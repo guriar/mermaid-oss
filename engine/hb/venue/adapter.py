@@ -11,23 +11,24 @@ config lacks is a refusal before any seat starts.
 import json
 import os
 import shlex
-import subprocess
-import sys
 from pathlib import Path
 
-from hb.rig.common import cfg_or_empty, die, run
+from hb.rig.common import cfg_or_empty, die, own_doors, run
 
-CAPABILITIES = ("accounts", "ui", "model", "states", "deploy", "database")
+CAPABILITIES = ("accounts", "ui", "model", "states", "deploy", "database", "coverage", "migrations")
 # which command key each capability needs when declared
 NEEDS = {"states": ("state_build", "state_check", "state_undo", "states"),
-         "accounts": ("sign_in",), "model": ("set_model", "say"), "database": ("database_lease", "database_release"),
-         "ui": ("ui",), "deploy": ()}
-ALWAYS = ("capabilities", "up", "down", "list")
-PLACEHOLDERS = {"capabilities": (), "list": (), "up": ("name", "worktree", "attempt", "options"), "down": ("name", "keep"),
+         "accounts": ("sign_in",), "model": ("set_model", "say"), "database": (),
+         "ui": ("ui",), "deploy": (), "coverage": ("coverage_reset", "coverage_read"),
+         "migrations": ("migrate_up", "migrate_down", "migrate_status", "data_snapshot")}
+ALWAYS = ("capabilities", "up", "down")
+PLACEHOLDERS = {"capabilities": (), "up": ("name", "worktree", "attempt", "options"), "down": ("name", "keep"),
                 "state_build": ("state", "name"), "state_check": ("state", "name"), "state_undo": ("state", "name"),
-                "sign_in": ("name",), "set_model": ("name", "real"), "say": ("name", "text"), "reload": ("name",),
-                "demo_provision": ("slug",), "database_lease": ("slug",), "database_release": ("slug",),
-                "memory": ("name",), "purge": ("name",), "prepare_worktree": ("worktree",)}
+                "sign_in": ("name",), "set_model": ("name", "real"), "say": ("name", "text"),
+                "demo_provision": ("slug",), "purge": ("name",), "prepare_worktree": ("worktree",),
+                "coverage_reset": ("name",), "coverage_read": ("name",),
+                "migrate_up": ("name",), "migrate_down": ("name", "target"), "migrate_status": ("name",),
+                "data_snapshot": ("name",)}
 # the placeholders a call may leave empty; every other one is a value the stage must hand over
 OPTIONAL = {"options", "keep"}
 _CAPS = {}
@@ -48,7 +49,9 @@ def not_offered(capability):
 
 # what each capability's absence leaves unrun, in the record's words
 SKIPS = {"ui": "the drive and the pictures", "model": "the battery and the chat audit", "accounts": "sign-in and the demo's venue",
-         "states": "the doors and the rehearsal", "deploy": "the deploy watch and the demo", "database": "the test database lease"}
+         "states": "the doors and the rehearsal", "deploy": "the deploy watch and the demo", "database": "the test database lease",
+         "coverage": "the audit's carry-over, so every group walks every audit",
+         "migrations": "the migration rehearsal"}
 
 
 def not_offered_lines(c=None):
@@ -70,7 +73,7 @@ def _format(token, **values):
         die(f"venue: a command string has a brace the engine cannot read: {ex}", 2, token=token)
 
 
-def argv(key, c=None, **values):
+def argv(key, c=None, tree=None, **values):
     """The command's argv: the template is split first (POSIX, so quotes survive on Windows), then
     each token is filled, so a value with spaces or quotes is one argument and a value's own
     backslashes are kept. An optional placeholder left empty drops its token; an optional one
@@ -89,7 +92,7 @@ def argv(key, c=None, **values):
             out.extend(shlex.split(str(values.get(bare) or ""), posix=True))
             continue
         out.append(_format(token, **values))
-    return out
+    return own_doors(out, tree)
 
 
 def check_config(c=None):
@@ -114,16 +117,6 @@ def check_config(c=None):
         for key in NEEDS.get(cap, ()):
             if key not in v:
                 problems.append(f"venue declares {cap} but has no venue.{key}")
-    reuse_table = v.get("reuse")
-    if reuse_table is not None:
-        if not isinstance(reuse_table, dict):
-            problems.append("venue.reuse is not a map of path prefix to keep, reload or rebuild")
-        else:
-            for prefix, verdict in reuse_table.items():
-                if verdict not in ("keep", "reload", "rebuild"):
-                    problems.append(f"venue.reuse[{prefix!r}] is {verdict!r}, not keep, reload or rebuild")
-            if "reload" in reuse_table.values() and not isinstance(v.get("reload"), str):
-                problems.append("venue.reuse maps a path to reload and there is no venue.reload command")
     if "ui" in caps:
         driver = (v.get("ui") or {}).get("driver") if isinstance(v.get("ui"), dict) else None
         if not isinstance(driver, dict) or not driver.get("command"):
@@ -144,7 +137,7 @@ def _last_json(text):
 
 def call(key, cwd=None, timeout=600, c=None, **values):
     """(rc, json_or_None, text) of one venue command; `c` is the config whose block names it, else the tree's."""
-    rc, out, err = run(argv(key, c=c, **values), cwd=str(cwd) if cwd else None, timeout=timeout,
+    rc, out, err = run(argv(key, c=c, tree=cwd, **values), cwd=str(cwd) if cwd else None, timeout=timeout,
                        env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     return rc, _last_json(out), (out or "") + (err or "")
 
@@ -187,26 +180,23 @@ def down(name, keep=False, timeout=600):
     return rc == 0, text[-300:]
 
 
-def listed(timeout=120):
-    rc, js, text = call("list", timeout=timeout)
-    if rc != 0 or not isinstance(js, list):
-        die("venue: the list command did not answer with one JSON list", 2, rc=rc, tail=text[-300:])
-    return js
+def state(verb, state_id, name, timeout=600, tree=None):
+    """verb is build, check or undo. (held_or_ok, text). With `tree`, the command runs from that tree and
+    a door the tree carries is read inside it (argv), so a state a branch adds is built by the branch's own
+    catalog and doors, never the canon checkout's."""
+    rc, out, err = run(argv(f"state_{verb}", tree=tree, state=state_id, name=name), cwd=str(tree).replace("\\", "/") if tree else None,
+                       timeout=timeout, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    return rc == 0, ((out or "") + (err or ""))[-300:]
 
 
-def state(verb, state_id, name, timeout=600):
-    """verb is build, check or undo. (held_or_ok, text)."""
-    rc, _js, text = call(f"state_{verb}", timeout=timeout, state=state_id, name=name)
-    return rc == 0, text[-300:]
-
-
-def states_catalog(c=None):
-    """The product's states catalog, read from the path under venue.states; {} without `states`."""
+def states_catalog(c=None, tree=None):
+    """The product's states catalog, read from the path under venue.states; {} without `states`. With
+    `tree`, a relative path is read inside that tree, so a branch's states are its own."""
     p = block(c).get("states")
     if not p:
         return {}
     from hb.rig.common import canon
-    path = Path(p) if Path(p).is_absolute() else canon() / p
+    path = Path(p) if Path(p).is_absolute() else Path(tree or canon()) / p
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as ex:
@@ -226,44 +216,14 @@ def set_model(name, real, timeout=300):
     return rc == 0, (js if isinstance(js, dict) else {"tail": text[-200:]})
 
 
-def say(name, text_in, timeout=600):
-    rc, js, text = call("say", timeout=timeout, name=name, text=text_in)
-    return js if rc == 0 and isinstance(js, dict) else {"error": text[-300:]}
-
-
-def reuse(changed_paths):
-    """keep, reload or rebuild for a change set, by the longest matching prefix in venue.reuse;
-    rebuild when nothing matches or no table is given, because a venue that cannot say is rebuilt."""
-    table = block().get("reuse") or {}
-    if not changed_paths:
-        return "keep"
-    if not isinstance(table, dict) or not table:
-        return "rebuild"
-    rank = {"keep": 0, "reload": 1, "rebuild": 2}
-    worst = "keep"
-    for p in changed_paths:
-        p = str(p).replace("\\", "/")
-        best = max((k for k in table if p.startswith(k)), key=len, default=None)
-        verdict = table.get(best, "rebuild") if best else "rebuild"
-        if rank.get(verdict, 2) > rank[worst]:
-            worst = verdict
-    return worst
-
-
-def reload(name, timeout=600):
-    rc, _js, text = call("reload", timeout=timeout, name=name)
-    return rc == 0, text[-300:]
-
-
-def memory_bytes(name):
-    """Bytes the venue holds now, or None when the product offers no memory command."""
-    if "memory" not in block():
-        return None
-    rc, js, _ = call("memory", timeout=60, name=name)
-    try:
-        return int(js.get("bytes")) if rc == 0 and isinstance(js, dict) else None
-    except (TypeError, ValueError):
-        return None
+def coverage(verb, name, timeout=120):
+    """reset: zero the venue's measured files; read: {"files": [...], "sees": [globs]} since the reset,
+    or None when the venue did not answer one."""
+    rc, js, _ = call(f"coverage_{verb}", timeout=timeout, name=name)
+    if verb == "reset":
+        return rc == 0
+    ok = rc == 0 and isinstance(js, dict) and isinstance(js.get("files"), list) and isinstance(js.get("sees"), list)
+    return {"files": sorted({str(f).replace("\\", "/") for f in js["files"]}), "sees": js["sees"]} if ok else None
 
 
 def purge(name, timeout=600):
@@ -280,12 +240,17 @@ def prepare_worktree(worktree, timeout=600):
     return rc == 0, text[-300:]
 
 
-def database(verb, slug, timeout=600, cwd=None):
-    """verb is lease or release. lease returns the url the product printed."""
-    rc, js, text = call(f"database_{verb}", cwd=cwd, timeout=timeout, slug=slug)
-    if verb == "lease":
-        return (js.get("url") if rc == 0 and isinstance(js, dict) else None), text[-300:]
-    return rc == 0, text[-300:]
+def migrate(verb, name, cwd, target=None, timeout=1800):
+    """verb is up, down or status: (rc, json_or_None, text). down takes `target`, the head it returns to."""
+    values = {"target": target} if verb == "down" else {}
+    return call(f"migrate_{verb}", cwd=cwd, timeout=timeout, name=name, **values)
+
+
+def data_snapshot(name, cwd, timeout=600):
+    """(rc, the snapshot's stdout lines sorted): compared as text, so the product's row order never reads as a change."""
+    rc, out, err = run(argv("data_snapshot", name=name), cwd=str(cwd), timeout=timeout,
+                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    return rc, sorted(l for l in (out or "").splitlines() if l.strip()) if rc == 0 else [err[-300:]]
 
 
 def ui_driver(session=None, origin=None):

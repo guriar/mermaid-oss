@@ -1,7 +1,7 @@
 """hb.common - plumbing every seam stands on: exit, exec, output, config, paths, clocks."""
 
 import datetime as dt
-import hashlib
+import functools
 import json
 import os
 import re
@@ -11,7 +11,7 @@ import time
 import urllib.parse
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # The file every caller invokes. A seam module's own __file__ points inside the
 # package, so a re-invocation names this, never the module it happens to sit in.
@@ -74,8 +74,8 @@ def invoking_root():
     `canon()` resolves
     `--git-common-dir`, which from ANY linked worktree points back at the canon
     checkout, so every path hb built resolved against canon whatever tree the
-    caller stood in, following neither cwd nor any flag. ship-slice v8 mandates
-    worktrees, so that was every slice.
+    caller stood in, following neither cwd nor any flag. The factory works in
+    worktrees, so that was every run.
 
     ABSENT is a named state here. None means "cwd is not inside a worktree", never
     "use canon": the caller picks the fallback and says which it used.
@@ -86,6 +86,25 @@ def invoking_root():
     return Path(o.strip())
 
 
+def own_doors(args, tree=None):
+    """`args` with each token the config spells under the canon checkout read inside the run's tree (`tree`, else
+    the worktree the caller stands in) when that tree carries the file, so a run uses its own fix to a door before
+    it lands; a file the tree does not carry keeps the configured path."""
+    tree = tree or invoking_root()
+    home = str(canon()).replace("\\", "/").rstrip("/")
+    here = str(tree or "").replace("\\", "/").rstrip("/")
+    if not here or here.lower() == home.lower():
+        return list(args)
+
+    def own(token):
+        path = str(token).replace("\\", "/")
+        if not path.lower().startswith(home.lower() + "/"):
+            return token
+        mine = here + path[len(home):]
+        return mine if Path(mine).exists() else token
+    return [own(t) for t in args]
+
+
 def doc_root():
     """Where the REPO'S OWN documents live for this invocation: the contract
     manifests, the delivery ledger, the class-(b) registry. The INVOKING worktree,
@@ -93,23 +112,72 @@ def doc_root():
 
     Contrast `canon()`, which stays correct for harness STATE (
     evidence, locks): that state is shared across every worktree by design, and
-    moving it per-tree would split a slice's own record in half.
+    moving it per-tree would split a run's own record in half.
     """
     return invoking_root() or canon()
 
 
+CONFIG = Path(".claude") / "harness-config.json"
+
+
+def _read_json(text):
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+@functools.lru_cache(maxsize=None)
+def branch_overlay(tree, home, stamp=None):
+    """The config keys the branch at `tree` changed since it left the branch `home` stands on, one level deep:
+    a run that adds its own gate or venue key is measured by it, a key the branch only deleted keeps canon's
+    value, and canon's uncommitted keys stand for every tree."""
+    if Path(tree) == Path(home) or not (Path(tree) / CONFIG).exists():
+        return {}
+    ours = _read_json((Path(tree) / CONFIG).read_text(encoding="utf-8"))
+    rc, head, _ = run(["git", "-C", str(home), "rev-parse", "HEAD"])
+    rc2, fork, _ = run(["git", "-C", str(tree), "merge-base", "HEAD", head.strip()]) if rc == 0 else (1, "", "")
+    if ours is None or rc2 != 0:
+        return {}
+    rc3, text, _ = run(["git", "-C", str(tree), "show", f"{fork.strip()}:{CONFIG.as_posix()}"])
+    theirs = (_read_json(text) if rc3 == 0 else None) or {}
+    overlay = {}
+    for key, value in ours.items():
+        was = theirs.get(key)
+        if value == was:
+            continue
+        if isinstance(value, dict) and isinstance(was, dict):
+            overlay[key] = {k: v for k, v in value.items() if was.get(k) != v}
+        else:
+            overlay[key] = value
+    return overlay
+
+
+def _with_overlay(doc):
+    tree = doc_root()
+    mine = tree / CONFIG
+    overlay = branch_overlay(str(tree), str(canon()), mine.stat().st_mtime_ns if mine.exists() else None)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(doc.get(key), dict):
+            doc[key] = dict(doc[key], **value)
+        else:
+            doc[key] = value
+    return doc
+
+
 def cfg():
-    p = canon() / ".claude" / "harness-config.json"
+    p = canon() / CONFIG
     if not p.exists():
         die(f"missing machine config {p}, project layer not provisioned")
-    return json.loads(p.read_text(encoding="utf-8"))
+    return _with_overlay(json.loads(p.read_text(encoding="utf-8")))
 
 
 def cfg_or_empty():
     """The machine config, or {} where none is provisioned (a drill, a bare host): for a
     reader whose every key has a default, so a missing file is no refusal."""
-    p = canon() / ".claude" / "harness-config.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    p = canon() / CONFIG
+    return _with_overlay(json.loads(p.read_text(encoding="utf-8"))) if p.exists() else {}
 
 
 def state_dir(c=None):
@@ -247,7 +315,7 @@ def _canon_python():
 
 def _locked_rmw(path: Path, default: dict, fn):
     """Read-modify-write under ONE lock hold. The docket's load-outside-lock pattern
-    is fine for an owner walk (one writer); a registry two LIVE waves hit
+    is fine for an owner walk (one writer); a registry two live runs hit
     concurrently loses updates without it, acquire A, acquire B, write B, write A
     and A's hold silently vanishes (S1 atomicity drill). fn(m) mutates m in place
     and returns (obj, exit_code); m is always written back (a refusal path that
@@ -275,12 +343,6 @@ def _locked_rmw(path: Path, default: dict, fn):
             pass
 
 
-def _manifest_path(slug, root=None):
-    # `doc_root()`, not `canon()`. A manifest amended on the slice branch
-    # is invisible from canon, and canon rests on dev.
-    return (root or doc_root()) / _P('manifest_dir') / f"{slug}.yaml"
-
-
 def _ledger_path(root=None):
     # The ledger of the INVOKING worktree. Reading canon's copy
     # reported converted findings as "no ledger row" while the rows existed on the
@@ -288,213 +350,52 @@ def _ledger_path(root=None):
     return (root or doc_root()) / _P('ledger_file')
 
 
-def _sha256_file(p: Path):
-    """sha256 over RAW BYTES. Deliberately not line-ending normalized: a mock
-    rewritten by an editor that flips CRLF IS a different artifact, and §0 rules
-    that a mutable mock is not an identity. Returns None when unreadable, the
-    caller must render that as UNMEASURED, never as a mismatch."""
-    try:
-        h = hashlib.sha256()
-        with open(p, "rb") as f:
-            for chunk in iter(lambda: f.read(65536), b""):
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        return None
+def run_ledger_file(run_id):
+    """A run's own ledger file, relative to the tree: `runs/<run_id>.jsonl` beside paths.ledger_file, the one
+    file a landing writes, so two open PRs never touch one file; None when the product names no ledger."""
+    ledger = (cfg_or_empty().get("paths") or {}).get("ledger_file")
+    return (PurePosixPath(ledger).parent / "runs" / f"{run_id}.jsonl").as_posix() if ledger else None
 
 
-# ── a strict YAML SUBSET reader (no new deps) ────────────────────────────────
-#
-# PyYAML is not installed on this host (measured: ModuleNotFoundError, python
-# 3.11.9) and hb.py is single-file/no-deps by contract. So the manifest reader
-# supports a DECLARED SUBSET and REFUSES everything else by name. That refusal
-# is rc=2 `manifest-unparseable`, "this reader cannot measure the file", which
-# is NOT the same claim as "the manifest is invalid". A lenient parser
-# that guessed at an unsupported construct would produce a confidently wrong
-# item list, and every gate downstream keys off that list.
-#
-# SUBSET: block mappings, block sequences (scalars and mappings), `#` comments,
-# single/double quoted scalars, int/float/bool/null, plain strings. REFUSED:
-# anchors/aliases, tags, flow (inline) collections, block scalars (| >),
-# multi-document streams, tab indentation.
-
-
-class _YamlSubsetError(Exception):
-    """Raised when the manifest uses YAML this reader does not implement.
-    Carries the line number: an unparseable file must name WHERE it lost."""
-
-
-NEWLINE = chr(10)
-
-
-def _slice_key(v):
-    """Slice assignment is compared as a STRING with any leading '#' stripped -
-    a manifest may write `slice: 42` (int) or `slice: "#42"`; both name the
-    same slice and a type mismatch must never read as 'unassigned'."""
-    if v is None:
-        return None
-    s = str(v).strip().lstrip("#")
-    return s or None
-
-
-def _item_precedence(doc, item):
-    """§1.1 precedence is a MANIFEST FIELD, per surface, declared at the sitting -
-    it never degrades into a builder's impression. Resolution order: the item's
-    own field · the surface's declaration · the manifest default. A value that
-    resolves nowhere returns None and the caller must render it UNDECLARED, never
-    default it to artifact-first (defaulting an authority field is the honesty-
-    parameter defect: CLAUDE.md, an honesty default must CLAIM LESS)."""
-    prec = doc.get("precedence") if isinstance(doc.get("precedence"), dict) else {}
-    if item.get("precedence"):
-        return str(item["precedence"]), "item"
-    surf = item.get("surface")
-    per = prec.get("surfaces") if isinstance(prec.get("surfaces"), dict) else {}
-    if surf and per.get(surf):
-        return str(per[surf]), f"surface:{surf}"
-    if prec.get("default"):
-        return str(prec["default"]), "manifest-default"
-    return None, "UNDECLARED"
-
-
-def _manifest_artifacts(doc, items=None):
-    """Every artifact reference reachable from `items` (or the whole manifest),
-    as {path: declared_sha256_or_None}. Manifest-level `artifacts:` entries are
-    the registry; an item may name one by path."""
-    declared = {}
-    for a_ in (doc.get("artifacts") or []):
-        if isinstance(a_, dict) and a_.get("path"):
-            declared[str(a_["path"])] = a_.get("sha256")
-    if items is None:
-        return declared
-    used = {}
-    for it in items:
-        for key in ("artifact", "mock", "demo"):
-            v = it.get(key)
-            if not v:
-                continue
-            for path in ([v] if isinstance(v, str) else v):
-                used[str(path)] = declared.get(str(path))
-    # An item-level artifact absent from the registry has NO declared hash, the
-    # caller refuses on that (an unhashed mock is a mutable mock, §0).
-    return used or declared
-
-
-def _verify_artifacts(doc, items, root=None):
-    """Hash every artifact the subset depends on. Returns (rows, problems).
-    Three outcomes per artifact, never two: matched · MISMATCH (measured, the
-    mock moved under the contract) · UNMEASURED (missing file, unreadable file,
-    or no declared hash). They route differently and must never collapse.
-
-    Resolves against the INVOKING worktree (doc_root), not canon, the
-    gate was hashing a file no builder in the wave reads (canon rests on dev;
-    the slice builds in its worktree). When the two trees hold different bytes
-    the row says so, naming both hashes and which tree each came from: a gate
-    that cannot say which file it hashed cannot certify identity.
-
-    Declared hashes are computed from COMMITTED BLOBS (LF); this host
-    checks out CRLF, so a raw-bytes compare false-positives on EVERY unchanged
-    text artifact, which trains readers to discount drift output. Newlines are
-    normalized ON COMPARE; a match via
-    normalization is named `match_basis: newline-normalized` so it is visible.
-    A real one-character content change still mismatches, normalization
-    collapses \\r\\n to \\n and nothing else."""
-    root = root or doc_root()
-    can = canon()
-    rows, problems = [], []
-    for rel, declared in sorted(_manifest_artifacts(doc, items).items()):
-        p = (root / rel) if not Path(rel).is_absolute() else Path(rel)
-        row = {"path": rel, "abs": str(p), "hashed_tree": str(root),
-               "declared_sha256": declared}
-        if not Path(rel).is_absolute() and can != root:
-            cp_ = can / rel
-            ch = _sha256_file(cp_) if cp_.exists() else None
-            wh = _sha256_file(p) if p.exists() else None
-            if ch != wh:
-                row["tree_divergence"] = {
-                    "worktree": {"tree": str(root), "sha256": wh},
-                    "canon": {"tree": str(can), "sha256": ch},
-                    "note": "the two trees hold DIFFERENT bytes for this "
-                            "artifact; the verdict below is about the "
-                            "worktree copy (the one the slice builds against)"}
-        if not p.exists():
-            row["verdict"] = "artifact-missing"
-            row["actual_sha256"] = None
-            problems.append(f"{rel}: declared by the manifest but NOT ON DISK at "
-                            f"{p}, a cited-but-absent artifact is UNMEASURED, "
-                            "never a pass")
-        elif not declared:
-            row["verdict"] = "artifact-unhashed"
-            row["actual_sha256"] = _sha256_file(p)
-            problems.append(f"{rel}: the manifest declares NO sha256 for this "
-                            "artifact, so nothing pins which bytes the contract "
-                            "means. A mutable mock is not an identity (§0). "
-                            f"Observed content hash: {row['actual_sha256']}")
-        else:
-            actual = _sha256_file(p)
-            row["actual_sha256"] = actual
-            norm = None
-            if actual is not None and actual != declared:
-                try:
-                    norm = hashlib.sha256(
-                        p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-                except OSError:
-                    norm = None
-            if actual is None:
-                row["verdict"] = "artifact-unreadable"
-                problems.append(f"{rel}: exists but could not be READ, unreadable "
-                                "is UNMEASURED, never a match")
-            elif actual == declared:
-                row["verdict"] = "artifact-matched"
-                row["match_basis"] = "raw"
-            elif norm == declared:
-                # A CRLF checkout of the LF blob, identical content.
-                row["verdict"] = "artifact-matched"
-                row["match_basis"] = "newline-normalized"
-            else:
-                row["verdict"] = "artifact-hash-mismatch"
-                row["normalized_sha256"] = norm
-                problems.append(f"{rel}: content hash {actual[:16]} (normalized "
-                                f"{str(norm)[:16]}) does NOT match the manifest's "
-                                f"declared {str(declared)[:16]}, the artifact "
-                                "changed under the contract, and it is not a "
-                                "line-ending artifact (checked). Re-approve "
-                                "it and amend the manifest (a commit citing the "
-                                "ruling), or restore the approved bytes.")
-        rows.append(row)
-    return rows, problems
+def _ledger_files(root=None):
+    """Every file of the delivery ledger: paths.ledger_file, then each run's own file under runs/, by name."""
+    main = _ledger_path(root)
+    return [main] + sorted((main.parent / "runs").glob("*.jsonl"))
 
 
 # ── the delivery ledger (§0 · §5.3) ──────────────────────────────────────────
 
 
-def _ledger_read(root=None):
-    """(events, err). A malformed line is NEVER skipped silently, it is returned
-    as a named problem, because a ledger that quietly drops rows is exactly the
-    fake-green the ledger exists to prevent."""
-    p = _ledger_path(root)
-    if not p.exists():
+def _ledger_read(root=None, files=None):
+    """(events, err): the rows of `files` (default every file of the ledger) as one set, in file order. A
+    malformed line is NEVER skipped silently, it is returned as a named problem, because a ledger that
+    quietly drops rows is exactly the fake-green the ledger exists to prevent."""
+    files = _ledger_files(root) if files is None else files
+    present = [p for p in files if p.exists()]
+    if not present:
         # dk-family: a never-created ledger must not render as an empty one -
         # absent is a named state, not zero rows.
-        return [], {"error": f"delivery ledger at {p} does not exist, "
-                             "ABSENT is not the same as EMPTY (no wave has "
+        return [], {"error": f"delivery ledger at {', '.join(str(p) for p in files)} does not exist, "
+                             "ABSENT is not the same as EMPTY (no run has "
                              "ever folded rows, or the path is wrong)",
                     "verdict": "ledger-absent"}
     events, bad = [], []
-    try:
-        raw = p.read_text(encoding="utf-8")
-    except OSError as ex:
-        return [], {"error": f"delivery ledger at {p} is UNREADABLE ({ex}), "
-                             "unreadable is UNMEASURED, never an empty ledger",
-                    "verdict": "ledger-unreadable"}
-    for n, ln in enumerate(raw.splitlines(), 1):
-        if not ln.strip():
-            continue
+    for p in present:
         try:
-            events.append(json.loads(ln))
-        except json.JSONDecodeError as ex:
-            bad.append(f"line {n}: {ex}")
+            raw = p.read_text(encoding="utf-8")
+        except OSError as ex:
+            return [], {"error": f"delivery ledger at {p} is UNREADABLE ({ex}), "
+                                 "unreadable is UNMEASURED, never an empty ledger",
+                        "verdict": "ledger-unreadable"}
+        for n, ln in enumerate(raw.splitlines(), 1):
+            if not ln.strip():
+                continue
+            try:
+                events.append(json.loads(ln))
+            except json.JSONDecodeError as ex:
+                bad.append(f"{p.name} line {n}: {ex}")
     if bad:
-        return events, {"error": f"delivery ledger at {p} has {len(bad)} "
+        return events, {"error": f"delivery ledger has {len(bad)} "
                                  "UNPARSEABLE line(s); they are reported, never "
                                  "skipped, a dropped row reads as 'this item was "
                                  "never measured', which is a different claim from "
@@ -534,7 +435,6 @@ def _pr_state_for_head(c, branch):
     return (rows[0].get("state"), rows[0].get("number")) if rows else (None, None)
 
 
-_GOAL_TEXT_CACHE = {}
 
 
 def report_text(path) -> str:

@@ -16,7 +16,7 @@
 - Desired state as currently ruled: {{desired}}
 - Register to attach: `<paths.decisions_dir>/<surface>.md` (read before the sitting; a sitting that re-litigates a standing ruling without superseding it is the defect the registers exist to stop)
 - Prior ADRs touching this: <numbers, or none>
-- Design records: <`<paths.design_dir>/<slug>/` paths, or none>
+- Design records: <`design/<slug>/` paths in the record repository, or none>
 
 ## Recurrence
 {{recurrence}}
@@ -35,4 +35,4 @@
 {{evidence}}
 
 ---
-Docket: {{id}} · discovered by {{discovered_by}} · wave {{wave}} · filed {{ts}}
+Docket: {{id}} · discovered by {{discovered_by}} · filed {{ts}}

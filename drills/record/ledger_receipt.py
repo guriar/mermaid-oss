@@ -1,9 +1,9 @@
 #!/usr/bin/env python
-"""Offline drill for the 2026-09-11 train: the DIVERGED ledger state, the held_by and
-pass_rate filing check, anchor receipts, the review-size measure, the books fallback to
-the slice tip, and the wave-end stall row. Run:
+"""Offline drill for the ledger receipt: a DIVERGED row needs a ruling and is counted apart, and
+the tenant id follows the item's kind; the append rewrites the run's own file whole (T3) and the fold
+appends every run's file to paths.ledger_file once and removes it (T4). Run:
 
-    python engine/drill_train1.py
+    python drills/record/ledger_receipt.py
 
 Throwaway git repo + state dir per run; never touches real state, never calls gh.
 """
@@ -24,11 +24,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-os.environ.setdefault("HB_MEMORY_FREE_GB", "64")  # the drills measure the engine, never this host's memory
-os.environ.setdefault("HB_MEMORY_TOTAL_GB", "32")
-os.environ.setdefault("HB_SETTLE_S", "0.2")
-os.environ.setdefault("HB_SETTLE_MAX_S", "1")
-os.environ.setdefault("HB_FORCE_AFTER_S", "1")
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HB_SRC = ENGINE / "hb.py"
@@ -56,82 +51,16 @@ def git(repo, *args, env=None):
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, env=env)
 
 
-MANIFEST = """schema: "manifest/v1"
-wave: "drill"
-id_prefix: "DR"
-precedence:
-  default: "artifact-first"
-artifacts: []
-rulings: []
-fixture_recipes:
-  - id: "a fresh venue"
-    steps:
-      - "stand a fresh venue"
-items:
-  - id: "DR-01"
-    rev: 1
-    slice: "one"
-    kind: "screen"
-    says: "the card shows"
-    when: "the venue opens"
-    then: "the card shows"
-    fixture_recipe_id: "a fresh venue"
-    drivable: true
-  - id: "DR-02"
-    rev: 1
-    slice: "one"
-    kind: "chat-verb"
-    held_by: "model"
-    pass_rate: "4/5"
-    says: "the model asks"
-    when: "a bare number"
-    then: "the model asks the unit"
-    fixture_recipe_id: "a fresh venue"
-    drivable: true
-"""
+def rule(rid, proof, **more):
+    return dict({"id": rid, "rev": 1, "says": f"rule {rid} holds", "proof": proof, "states": ["all"],
+                 "cases": [{"id": f"{rid}-C", "when": "the venue opens", "then": "it holds", "boundary": "screen"}]}, **more)
 
-MEASURE_ITEM = """  - id: "DR-06"
-    rev: 1
-    slice: "one"
-    kind: "measure"
-    says: "the derived face equals the hand-built one"
-    when: "the parity test runs"
-    then: "every diff is empty"
-    fixture_recipe_id: "a fresh venue"
-    drivable: true
-"""
 
-BAD_ITEMS = """  - id: "DR-03"
-    rev: 1
-    slice: "one"
-    kind: "chat-verb"
-    held_by: "prompt"
-    says: "x"
-    when: "x"
-    then: "x"
-    fixture_recipe_id: "a fresh venue"
-    drivable: true
-  - id: "DR-04"
-    rev: 1
-    slice: "one"
-    kind: "chat-verb"
-    says: "x"
-    when: "x"
-    then: "x"
-    fixture_recipe_id: "a fresh venue"
-    drivable: true
-  - id: "DR-05"
-    rev: 1
-    slice: "one"
-    kind: "chat-verb"
-    held_by: "model"
-    pass_rate: "6/5"
-    says: "x"
-    when: "x"
-    then: "x"
-    fixture_recipe_id: "a fresh venue"
-    drivable: true
-"""
+# a contract file as products carry it: the slice carve's keys ride along and are read past
+MANIFEST = json.dumps({"schema": "contract/v2", "wave": "drill", "slices": [{"key": "one", "gets": "x"}],
+                       "states": [], "rulings": [],
+                       "rules": [rule("DR-01", "eyes", slice="one"), rule("DR-02", "model", slice="one"),
+                                 rule("DR-06", "test", slice="one")]})
 
 
 def main():
@@ -143,7 +72,7 @@ def main():
     git(repo, "init", "-q")
     (repo / ".gitignore").write_text("hb.py\nhb/\n.claude/\n.context/\n", encoding="utf-8")
     (repo / "docs" / "manifests").mkdir(parents=True)
-    (repo / "docs" / "manifests" / "drill.yaml").write_text(MANIFEST, encoding="utf-8")
+    (repo / "docs" / "manifests" / "drill.json").write_text(MANIFEST, encoding="utf-8")
     (repo / "docs" / "ledger").mkdir(parents=True)
     (repo / "docs" / "ledger" / "delivery.jsonl").write_text("", encoding="utf-8")
     git(repo, "add", "-A")
@@ -172,11 +101,9 @@ def main():
         "parallel": {"builder_slots": 3},
     }), encoding="utf-8")
     state = repo / ".context" / "harness"
-    (state / "slices").mkdir(parents=True)
     (state / "evidence" / "9001").mkdir(parents=True)
     (state / "evidence" / "9001" / "tree.txt").write_text("tree", encoding="utf-8")
 
-    mp = repo / "docs" / "manifests" / "drill.yaml"
     print("drill T2 - ledger receipt: DIVERGED needs a ruling and is counted apart")
     common = ["ledger", "receipt", "--issue", "9001", "--slug", "drill", "--item", "DR-01", "--sha", "deadbeef",
               "--tenant-id", "tenant-1", "--situation", "a fresh venue", "--observed", "built to R7",
@@ -189,21 +116,23 @@ def main():
     check("the row carries the ruling", rows and rows[-1].get("state") == "DIVERGED" and rows[-1].get("ruling") == "dk-7", str(rows[-1:])[:300])
     check("a row with no --served-sha records the served sha as not given",
           (rows[-1].get("env_identity") or {}).get("served_sha") == "not given", str(rows[-1:])[:300])
+    check("a row joins its rule at the contract's rev and writes no wave or source",
+          rows[-1].get("rev") == 1 and rows[-1].get("manifest", "").endswith("drill.json")
+          and "wave" not in rows[-1] and "source" not in rows[-1], str(rows[-1:])[:300])
     rc, d = hb(repo, *common, "--state", "DIVERGED", "--ruling", "dk-7", "--substate", "failed")
     check("DIVERGED refuses a substate", rc == 2, str(d)[:200])
 
     print("drill T2b - ledger receipt: the tenant id follows the item's kind")
-    mp.write_text(MANIFEST + MEASURE_ITEM, encoding="utf-8")
     receipts = state / "evidence" / "9001" / "receipts.jsonl"
     # T3 counts this file's rows; the rows booked here are put back after
     kept = receipts.read_text(encoding="utf-8")
     plain = ["ledger", "receipt", "--issue", "9001", "--slug", "drill", "--sha", "deadbeef", "--state", "WORKS",
              "--situation", "the parity test seeds its own venue state", "--observed", "every diff empty",
              "--evidence", str(state / "evidence" / "9001" / "tree.txt")]
-    rc, d = hb(repo, *plain, "--item", "DR-06")
+    rc, d = hb(repo, *plain, "--item", "DR-06", "--no-venue", "read from a unit pin")
     rows = [json.loads(ln) for ln in (state / "evidence" / "9001" / "receipts.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     ident = (rows[-1].get("env_identity") or {}) if rows else {}
-    check("a measure item with no tenant id books", rc == 0 and rows[-1].get("item") == "DR-06", str(d)[:300])
+    check("a test rule read from a unit pin books with no tenant id", rc == 0 and rows[-1].get("item") == "DR-06", str(d)[:300])
     check("its row names no tenant and says why", ident.get("tenant_id") is None and ident.get("tenant_basis") == "no-venue"
           and ident.get("no_venue"), str(ident)[:300])
     rc, d = hb(repo, *plain, "--item", "DR-02")
@@ -217,8 +146,48 @@ def main():
           str(rows[-1:])[:300])
     check("the served sha the caller gave is the row's", ident.get("served_sha") == "e39accb7"
           and ident.get("status") == "measured", str(ident)[:300])
-    mp.write_text(MANIFEST, encoding="utf-8")
     receipts.write_text(kept, encoding="utf-8")
+
+    print("drill T3 - ledger append: the named run's receipts are the run's own file, rewritten whole")
+    ledger = repo / "docs" / "ledger" / "delivery.jsonl"
+    run_file = repo / "docs" / "ledger" / "runs" / "here-drill.jsonl"
+    lines = lambda p: [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()] if p.exists() else []  # noqa: E731
+    rc, d = hb(repo, "ledger", "append")
+    check("an append that names no run is refused", rc == 2 and d.get("verdict") == "append-unscoped", str(d)[:300])
+    rc, d = hb(repo, "ledger", "append", "--issues", "9001")
+    check("an append that names no run file is refused", rc == 2 and d.get("verdict") == "append-no-run", str(d)[:300])
+    rc, d = hb(repo, "ledger", "append", "--issues", "9001", "--run", "here-drill")
+    events = lines(run_file)
+    check("the latest row per item is written to the run's own file, carrying no wave or source",
+          rc == 0 and d.get("appended") == 1 and len(events) == 1 and events[-1].get("item") == "DR-01"
+          and "wave" not in events[-1] and "source" not in events[-1], str(d)[:300])
+    check("the append never writes paths.ledger_file", ledger.read_bytes() == b"", str(ledger.read_bytes()[:200]))
+    rc, d = hb(repo, "ledger", "append", "--issues", "9001", "--run", "here-drill")
+    check("a second append rewrites the run's file, one row per item, never a second copy",
+          rc == 0 and [e.get("item") for e in lines(run_file)] == ["DR-01"], str(lines(run_file))[:300])
+
+    print("drill T4 - ledger fold: every run's file appended to paths.ledger_file once, and removed")
+    booked = lines(run_file)
+    rc, d = hb(repo, "ledger", "fold")
+    check("dry run: names the run files and the rows, and touches nothing",
+          rc == 0 and d.get("verdict") == "dry run" and d.get("runs") == ["docs/ledger/runs/here-drill.jsonl"]
+          and d.get("rows") == 1 and run_file.exists() and ledger.read_bytes() == b"", str(d)[:300])
+    rc, d = hb(repo, "ledger", "fold", "--write")
+    check("write: the run's rows go onto the end of paths.ledger_file and the run's file goes",
+          rc == 0 and d.get("verdict") == "folded" and lines(ledger) == booked and not run_file.exists(), str(d)[:300])
+    folded = ledger.read_bytes()
+    again = repo / "docs" / "ledger" / "runs" / "here-again.jsonl"
+    fresh = dict(booked[0], event_id="e-fresh", receipt_id="r-fresh", item="DR-06")
+    again.write_text(json.dumps(booked[0]) + "\n" + json.dumps(fresh) + "\n", encoding="utf-8")
+    rc, d = hb(repo, "ledger", "fold", "--write")
+    check("write: a row the ledger already holds by its receipt is not appended twice, the file before is kept",
+          rc == 0 and d.get("already") == 1 and d.get("rows") == 1 and ledger.read_bytes().startswith(folded)
+          and [e.get("item") for e in lines(ledger)] == ["DR-01", "DR-06"] and not again.exists(), str(d)[:300])
+    rc, d = hb(repo, "ledger", "fold", "--write")
+    check("write: with no run files there is nothing to fold", rc == 0 and d.get("verdict") == "nothing to fold", str(d)[:300])
+    rc, d = hb(repo, "ledger", "append", "--issues", "9001", "--run", "here-drill")
+    check("append: a receipt already folded into a ledger that carries rows is not booked again",
+          rc == 0 and d.get("appended") == 0 and d.get("already_present") == 1 and lines(run_file) == [], str(d)[:300])
 
     print(f"\n{'=' * 52}\n  {len(PASS)} passed · {len(FAIL)} failed"
           + (f"  -> {FAIL}" if FAIL else "  SUITE GREEN") + f"\n{'=' * 52}")

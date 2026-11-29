@@ -1,0 +1,44 @@
+{
+ "schema": "contract/v2",
+ "rulings": ["a draft opens in one place"],
+ "studio": {"branch": "studio/rich", "commit": "STUDIO_COMMIT"},
+ "doors_required": true,
+ "states": [
+  {"id": "one-open-draft", "says": "one draft is open", "steps": ["open a draft"]},
+  {"id": "two-drafts", "says": "two drafts are open", "steps": ["open two drafts"]},
+  {"id": "no-door-state", "says": "a state the venue has no door for", "steps": ["a person arranges it"]}
+ ],
+ "crops": [
+  {"id": "draft-card", "path": "design/rich/crops/draft-card.png", "sha256": "CROP_SHA_DRAFT_CARD"},
+  {"id": "pane", "path": "design/rich/crops/pane.png", "sha256": "CROP_SHA_PANE"}
+ ],
+ "rules": [
+  {"id": "R-T1", "rev": 2, "says": "the solver writes one draft per week", "proof": "test",
+   "states": ["all"], "crop": null,
+   "cases": [
+    {"id": "T-01", "when": "a week is solved twice", "then": "one draft stands for the week", "boundary": "wire"},
+    {"id": "T-02", "when": "the seeded week is solved", "then": "the solve time is written down", "boundary": "wire",
+     "kind": "measure"}]},
+  {"id": "R-E1", "rev": 1, "says": "the open draft reads as one card", "proof": "eyes",
+   "states": ["one-open-draft"], "crop": "draft-card", "doors": ["sales"],
+   "cases": [
+    {"id": "E-01", "when": "the manager opens the schedule", "then": "one draft card shows", "boundary": "screen"},
+    {"id": "E-02", "when": "the manager opens the draft", "then": "the card reads the week's dates", "boundary": "screen"}]},
+  {"id": "R-E2", "rev": 1, "says": "two drafts read as a stack", "proof": "eyes",
+   "states": ["two-drafts"], "crop": "pane", "doors": ["quiet"],
+   "cases": [{"id": "E-03", "when": "two drafts are open", "then": "the pane stacks them", "boundary": "screen"}]},
+  {"id": "R-E3", "rev": 1, "says": "a hand-arranged state still reads", "proof": "eyes",
+   "states": ["no-door-state"], "crop": null, "doors": ["quiet"],
+   "cases": [{"id": "E-04", "when": "the hand-arranged state stands", "then": "the screen reads it", "boundary": "screen"}]},
+  {"id": "R-M1", "rev": 1, "says": "The assistant opens the draft when asked", "proof": "model",
+   "states": ["all"], "crop": null, "doors": ["sales"], "golden": ["g-1", "g-2"], "pass_rate": "2/2", "battery": "set-a",
+   "cases": [{"id": "M-01", "when": "the manager asks to open the draft", "then": "the draft opens", "boundary": "wire"}]},
+  {"id": "R-M2", "rev": 1, "says": "The assistant names the week", "proof": "model",
+   "states": ["all"], "crop": null, "doors": ["sales"], "golden": ["g-3"], "pass_rate": "1/1", "battery": "set-limited",
+   "cases": [{"id": "M-02", "when": "the manager asks which week", "then": "the reply names the week", "boundary": "wire"}]},
+  {"id": "R-M3", "rev": 1, "says": "The assistant says when no draft is open", "proof": "model",
+   "states": ["all"], "crop": null, "doors": ["sales"], "golden": ["g-4"], "pass_rate": "1/1",
+   "cases": [{"id": "M-03", "when": "the manager asks with no draft open", "then": "the reply says none is open",
+              "boundary": "wire"}]}
+ ]
+}

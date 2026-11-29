@@ -1,13 +1,14 @@
-"""hb.run.pagehost - the run page kept up on this machine, apart from any chat.
+"""hb.record.pagehost - the live map kept up on this machine, apart from any chat.
 
     hb page --install | --uninstall
 
-The page server is one process on one port. Started from a chat it lives inside that
+The page server is one process on one port, for every product on the machine: a product joins the list
+in the mermaid home (`products.json`) the first time a run opens in it, and the map reads each one's runs. Started from a chat it lives inside that
 chat's job object, which refuses breakaway and kills it when the chat's process ends, so
 it died with no line in its log. On Windows a per-user scheduled task owns it instead:
-started at logon and at install, tried again every minute, one instance at a time. The
-product's entry reads the pin once at start, so a new pin restarts the server.
+started at logon and at install, tried again every minute, one instance at a time.
 """
+import json
 import os
 import socket
 import re
@@ -19,7 +20,8 @@ from datetime import datetime
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from hb.rig.common import HB_ENTRY, canon, cfg, run, state_dir
+from hb.rig.common import CONFIG, HB_ENTRY, canon, cfg, run, state_dir
+from hb.rig import versions
 
 TASK_PREFIX = "Harness run page"
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
@@ -34,9 +36,66 @@ def task_name(port):
 
 SESSION_ENV = ("CLAUDECODE", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_MESSAGING_SOCKET", "ANTHROPIC_BASE_URL",
                "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID",
-               "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_PID",
-               # a run restarted from the page takes the product's current pin, not the version this server runs
-               "HB_PINNED_ENTRY")
+               "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_PID")
+
+
+def _products_file():
+    return versions.home() / "products.json"
+
+
+def note_product(root):
+    """The product at `root` joins the machine's list, once."""
+    path, root = _products_file(), str(Path(root).resolve())
+    known = _known()
+    if root not in known:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # a product whose checkout is gone leaves the list as the next one joins
+        path.write_text(json.dumps([r for r in known if (Path(r) / CONFIG).is_file()] + [root], indent=1), encoding="utf-8")
+
+
+def _known():
+    try:
+        rows = json.loads(_products_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [str(r) for r in rows if isinstance(r, str)]
+
+
+def products():
+    """[{name, root, runs}] for each listed product still on disk: its name is its repository's, its runs
+    folder the one its own config names."""
+    out, names = [], set()
+    for root in _known():
+        try:
+            c = json.loads((Path(root) / CONFIG).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        name = str(c.get("repo") or Path(root).name).split("/")[-1] or Path(root).name
+        while name in names:
+            name += "-"
+        names.add(name)
+        out.append({"name": name, "root": root, "runs": str(Path(root) / str(c.get("state_dir") or "") / "runs")})
+    return out
+
+
+def machine_settings():
+    """What this machine says about its host, from `page.json` in the mermaid home: `thread_url`, the address
+    of a host thread with `{thread}` where its id goes. Absent, the map shows a thread's id and no link."""
+    try:
+        doc = json.loads((versions.home() / "page.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def serving(port):
+    """The engine entry the server on `port` runs from, or None when it does not say."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=3) as r:
+            return json.loads(r.read().decode("utf-8")).get("engine")
+    except (OSError, ValueError):
+        return None
 
 
 def page_port(port=None):
@@ -59,7 +118,9 @@ def ensure_running(port=None):
     port = page_port(port)
     url = f"http://127.0.0.1:{port}/"
     if answering(port):
-        return {"page": url, "started": None}
+        # a server left running by an older engine serves that engine's page; the caller's takes its place
+        if serving(port) == str(entry_path()) or not stop(port):
+            return {"page": url, "started": None}
     if task_installed(port) and run_task(port):
         started, alive = "task", lambda: True
     else:
@@ -76,8 +137,8 @@ def ensure_running(port=None):
 
 
 def entry_path():
-    """The entry this engine runs from: the frozen version a run pinned, else the tree's own hb.py."""
-    return Path(os.environ.get("HB_PINNED_ENTRY") or HB_ENTRY)
+    """The entry this engine runs from."""
+    return Path(HB_ENTRY)
 
 
 def windowless_python(exe=None):
@@ -95,7 +156,7 @@ def task_xml(root, entry, port, python, user, start=None):
     u, py, args, wd = (escape(str(x)) for x in (user, python, f'"{entry}" page --port {port}', root))
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>The harness run page at http://127.0.0.1:{port}/, kept up by hb page --install.</Description></RegistrationInfo>
+  <RegistrationInfo><Description>The harness record page at http://127.0.0.1:{port}/, kept up by hb page --install.</Description></RegistrationInfo>
   <Triggers>
     <LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId>{every}</LogonTrigger>
     <TimeTrigger><Enabled>true</Enabled><StartBoundary>{start}</StartBoundary>{every}</TimeTrigger>
@@ -177,18 +238,6 @@ def stop(port):
     while time.time() < deadline and answering(port):
         time.sleep(0.2)
     return pid
-
-
-def restart(port=None):
-    """After a pin change: the old server stops, and the task or a fresh process starts the
-    new pin's. Nothing answering means nothing to restart."""
-    port = page_port(port)
-    if not answering(port):
-        return {"restarted": False, "why": "nothing answered on the port"}
-    stopped = stop(port)
-    if not stopped:
-        return {"restarted": False, "why": "the port is held by something that is not a python page server"}
-    return {"restarted": True, "stopped": stopped, **ensure_running(port)}
 
 
 def install(port):

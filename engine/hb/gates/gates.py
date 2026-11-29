@@ -11,7 +11,8 @@ import sys
 import time
 from pathlib import Path
 
-from hb.rig.common import _canon_python, cfg, cfg_or_empty, die, is_test_path, out, run, state_dir
+from hb.rig import gitops
+from hb.rig.common import _canon_python, cfg, cfg_or_empty, die, invoking_root, is_test_path, out, own_doors, run, state_dir
 
 
 # The wrapper's bound sits above the longest gate a product runs, with headroom for a slower
@@ -54,7 +55,7 @@ def preflight(args, env, gate_name, cwd=None):
         rc_top, top, _e = run(["git", "rev-parse", "--show-toplevel"])
         cwd = top.strip() if rc_top == 0 and top.strip() else None
     request = json.dumps({"argv": args, "env": env, "gate": gate_name})
-    rc, o, e = run(shlex.split(command, posix=(os.name != "nt")), timeout=300, input=request,
+    rc, o, e = run(own_doors(shlex.split(command, posix=(os.name != "nt"))), timeout=300, input=request,
                    cwd=str(cwd) if cwd else None)
     answer = _last_json_line(o)
     if rc != 0 or not isinstance(answer, dict):
@@ -98,6 +99,9 @@ def _kill_tree(pid):
                 pass
 
 
+_LAUNCHERS = ("npx", "pnpx", "bunx")
+
+
 def _is_silent_ok(args):
     """Is this a tool whose silence means success (config `gates.silent_ok_tools`)? Exit 0
     with an empty capture is its pass shape; every other tool keeps the empty capture
@@ -106,6 +110,9 @@ def _is_silent_ok(args):
     names = []
     if args:
         names.append(Path(args[0]).stem.lower())
+    # `npx tsc` names its tool second; a launcher's own name says nothing about silence
+    if names and names[0] in _LAUNCHERS and len(args) > 1:
+        names.append(Path(args[1]).stem.lower())
     for i, tok in enumerate(args):
         if tok == "-m" and i + 1 < len(args):
             names.append(str(args[i + 1]).split(".")[0].lower())
@@ -122,6 +129,15 @@ def read_true_exit(text):
     partial artifact holds none: UNMEASURED, never green)."""
     found = _TRUE_EXIT_LINE.findall(str(text or ""))
     return int(found[-1]) if found else None
+
+
+def _gates_dir(issue):
+    """Inside a run's worktree the transcripts go under that run, so its closeout takes them with the rest;
+    a gate run outside any run keeps the shared folder."""
+    root = invoking_root()
+    slug = gitops.here_slug(root) if root else None
+    base = state_dir() / "runs" / gitops.run_id_for(slug) / "evidence" if slug else state_dir() / "evidence"
+    return base / "gates" / issue if slug else base / issue / "gates"
 
 
 def cmd_run_gate(a):
@@ -160,9 +176,7 @@ def cmd_run_gate(a):
                 f"`--`: dropped/moved tokens: {dropped or '(reordered)'} (typed: "
                 f"{' '.join(typed)}). A flag meant for the gate was likely eaten by "
                 "run-gate's own parser; quote the GATE_CMD line, never the invocation.")
-    # one gates dir per slice, under the slice's own evidence tree, so its artifacts
-    # travel with the rest of its evidence
-    outdir = state_dir() / "evidence" / (a.issue or "na").lstrip("#") / "gates"
+    outdir = _gates_dir((a.issue or "na").lstrip("#"))
     outdir.mkdir(parents=True, exist_ok=True)
     # UTC, like every other timestamp the harness writes; local time goes backwards at a DST change
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -389,7 +403,7 @@ def size_hold(base, head="HEAD", cwd=None):
         _, before_txt, _ = run(["git", "show", f"{base}:{path}"], timeout=60, **kw)
         head_lines = " ".join(after_txt.splitlines()[:8]).lower()
         if "generated" in head_lines or "do not edit" in head_lines:
-            continue  # a generated file's size is the generator's, not the wave's
+            continue  # a generated file's size is the generator's, not the run's
         after_n = len(after_txt.splitlines())
         before_n = len(before_txt.splitlines()) if before_txt else 0
         if after_n > before_n:
@@ -401,20 +415,17 @@ def size_hold(base, head="HEAD", cwd=None):
         for name, span in after_fns.items():
             was = before_fns.get(name, 0)
             if span <= was:
-                continue  # unchanged or shrunk: not this wave's doing
+                continue  # unchanged or shrunk: not this run's doing
             grown_funcs.append({"path": path, "name": name, "lines": span, "before": was})
             if largest_func is None or span > largest_func["lines"]:
                 largest_func = grown_funcs[-1]
-    # The hold is for what THIS wave did: a new file or function over the limit, one
-    # the wave pushed over the limit, or one already over that the wave grew by a
-    # tenth or more. The repo carries 10k-line modules from before the rule; a wave
-    # that adds forty lines to one is not the wave that made it a monolith, and a
-    # hold on every such touch would hold every wave.
+    # The hold is for what THIS run did: a new file or function over the limit, one it
+    # pushed over, or one already over that it grew by a tenth or more, because forty
+    # lines added to a 10k-line module from before the rule did not make it a monolith.
     def _grew_past(after, before, limit):
         return after > limit and (before <= limit or after >= before * grow)
-    # Every offender is named, not only the largest: the fallout wave's 1,465-line new
-    # service sat beside an 8,700-line module it grew by 184 lines, and "the largest
-    # file" alone would have named the wrong one.
+    # Every offender is named, not only the largest: a 1,465-line new service once sat
+    # beside an 8,700-line module the same change grew, and the largest alone named the wrong one.
     reasons = []
     for f in sorted(grown_files, key=lambda x: -x["after"]):
         if _grew_past(f["after"], f["before"], file_max):

@@ -1,57 +1,68 @@
-"""hb.run.view - a run as the owner sees it, read from its journal.
+"""hb.record.view - a factory run as the owner reads it, from its journal and the files it left.
 
-One reader for the run page and the board: where a run is on its line, which lanes are
-working side by side, what each item reads, what waits on the owner, and what it has
-cost. It writes nothing and decides nothing; every fact comes from the journal and the
-files the run already left.
+One reader for the record page and the closeout: the run's list with each step's state, the session's
+decisions, the review's findings, the gates the landing booked, the audit's rows with their red
+pictures, and the landing. It writes nothing and decides nothing: a line the PR body also prints comes
+from the function that prints it there (prbody, firstscreen, pictures, steps).
 """
+import contextlib
 import functools
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
+from hb.record import firstscreen
+from hb.record import pictures
+from hb.record import prbody
+from hb.record import steps
+from hb.record.journal import fold, runs_dir
+from hb.rig import gitops
 from hb.rig.common import report_text
-from hb.record import control
-from hb.record import live
-from hb.runner import liveness
-from hb.record import timeline
-from hb.runner import usage
-from hb.record import reducer
-from hb.record.journal import runs_dir
-from hb.record.prbody import wall_minutes
 
-from hb.record.journal import FINAL, FINISHED, HALTED, LANDED, PAUSED_LIMIT, STANDING, STOPPED
-STANDING_WORDS = "standing: PR open, waiting for the chat or the merge"
-RUN_LINE = ["Before", "Build", "Checks", "Review + test", "Fix", "Closing check", "Retest", "PR"]
-WAVE_LINE = ["Slices", "Combine", "Whole review", "Seams", "Full suite", "PR"]
-WAVE_AT = {"queue": 0.2, "wave-branch": 0.2, "slices": 0.5, "compose": 1.5, "review": 2.5, "check": 3.2,
-           "drive": 3.6, "repair": 3.6, "gates": 4.5}
-_CACHE = {}
+# the beats whose runs the page lists: a factory run (`hb worktree open`) and a revert (`hb revert`)
+FACTORY = ("here", "revert")
+CLOSED = ("WORKS", "BROKEN", "UNMEASURED")
+NOT_BOOKED = "not measured yet: the landing books the gates"
 
 
 @functools.lru_cache(maxsize=1)
-def root():
-    """The runs folder, found once: finding it asks git, and the board asks for every run."""
+def _own_root():
+    """The runs folder of the product the caller stands in, found once: finding it asks git."""
     return runs_dir()
+
+
+# another product's runs folder and the address its files are served under, while the map reads it
+_AT = {"root": None, "files": "/file"}
+
+
+def root():
+    return _AT["root"] or _own_root()
+
+
+@contextlib.contextmanager
+def at(runs, files):
+    """Read another product's runs inside the block: the one page shows every product on the machine."""
+    was = dict(_AT)
+    _AT.update(root=Path(runs), files=files)
+    try:
+        yield
+    finally:
+        _AT.update(was)
+
+
+def _file(run_id, rel):
+    return f"{_AT['files']}/{run_id}/{rel}"
 
 
 def _events(run_dir):
     p = Path(run_dir) / "journal.jsonl"
-    try:
-        st = p.stat()
-    except OSError:
-        return []
-    stamp = (st.st_mtime_ns, st.st_size)
-    hit = _CACHE.get(str(p))
-    if hit and hit[0] == stamp:
-        return hit[1]
     evs = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in (p.read_text(encoding="utf-8").splitlines() if p.is_file() else []):
         try:
             evs.append(json.loads(line))
         except ValueError:
             continue
-    _CACHE[str(p)] = (stamp, evs)
     return evs
 
 
@@ -62,310 +73,321 @@ def _json(path):
         return None
 
 
-def _fact(evs, phase, key=None):
-    for e in reversed(evs):
-        if e.get("kind") == "phase" and e.get("phase") == phase:
-            return e.get(key) if key else e
-    return None
-
-
-def _op(evs, key):
-    for e in reversed(evs):
-        if e.get("kind") == "op" and e.get("key") == key and e.get("state") == "complete":
-            return e.get("result")
-    return None
-
-
-def _receipts(run_dir, evs, items):
-    """The newest reading of each item: every drive's rows in the order they were written,
-    then the rows a test proved."""
-    rows = {}
-    seats = Path(run_dir) / "seats"
-    reports = sorted((d / "report.json" for d in seats.glob("verify-*")), key=lambda p: p.stat().st_mtime if p.exists() else 0) \
-        if seats.exists() else []
-    for rp in reports:
-        for r in (_json(rp) or {}).get("items") or []:
-            if r.get("substate") != "before-capture" and r.get("item"):
-                rows[r["item"]] = r
-    for e in evs:
-        if e.get("kind") == "proven-by-test":
-            for i in e.get("items") or []:
-                rows[i] = {"item": i, "state": "WORKS", "substate": "by-test"}
-    out = []
-    for it in items:
-        r = rows.get(it["item"]) or {}
-        b = r.get("battery") or {}
-        out.append({"item": it["item"], "text": it.get("then") or "", "proof": it.get("proof") or "eyes",
-                    "rate": it.get("pass_rate"), "state": r.get("state") or "", "substate": r.get("substate") or "",
-                    "pass_k": f"pass^k {b['pass_k']} over {b.get('cases')} cases" if b.get("pass_k") is not None else "",
-                    "seen": r.get("seen") or ""})
-    return out
-
-
-def _changelog(run_dir):
-    seats = Path(run_dir) / "seats"
-    for rp in sorted(seats.glob("build-*/report.json"), reverse=True) if seats.exists() else []:
-        line = str((_json(rp) or {}).get("changelog") or "").strip()
-        if line:
-            return line
-    return ""
-
-
-def _shots(run_dir, run_id):
-    """Before and after pairs by item and viewport (`<item>-<viewport>.png`), as addresses the
-    page can load."""
-    ev = Path(run_dir) / "evidence"
-    pairs = []
-    for b in sorted((ev / "before").glob("*.png")) if (ev / "before").is_dir() else []:
-        after = ev / "after" / b.name
-        pairs.append({"item": b.stem, "before": f"/file/{run_id}/before/{b.name}",
-                      "after": f"/file/{run_id}/after/{b.name}" if after.exists() else None})
-    return pairs
-
-
-def _demo(run_dir, run_id):
-    """The film the demo seat made after the merge, as the page plays it: the video, the
-    seat's own summary and chapters, and what launch.json says when no video came of it."""
-    d = Path(run_dir) / "evidence" / "demo"
-    if not d.is_dir():
-        return None
-    films = sorted(d.glob("*.webm")) + sorted(d.glob("*.mp4"))
-    launch = _json(d / "launch.json") or {}
-    text = lambda name: (d / name).read_text(encoding="utf-8", errors="replace") if (d / name).is_file() else ""
-    if not films and not launch:
-        return None
-    return {"video": f"/file/{run_id}/demo/{films[0].name}" if films else None,
-            "verdict": launch.get("verdict") or ("filmed" if films else None), "why": launch.get("why"),
-            "summary": text("summary.md"), "chapters": text("chapters.md")}
-
-
-def _open_stops(run_dir, evs, since="opened"):
-    """The run's unanswered stops since its last `since` boundary: a pass's opening, or for a
-    standing run its last next step, so a stop an earlier step outlived is not shown."""
-    answered = {k.casefold() for k in control.answers_by_id(run_dir)}
-    seen, out = set(), []
-    last_open = max((i for i, e in enumerate(evs) if (e.get("kind"), e.get("phase")) == ("phase", "opened")
-                     or (since == "next" and e.get("kind") == "next")), default=0)
-    for e in evs[last_open:]:
-        if e.get("kind") == "stop" and e.get("id") and e["id"] not in seen:
-            seen.add(e["id"])
-            if e["id"].casefold() not in answered:
-                out.append({"id": e["id"], "kind": e.get("stop_kind"), "text": e.get("text")})
-    return out
-
-
-def _state(evs, run_dir=None):
-    """The last final phase; else running while the run's process is there, however quiet,
-    and ended once it is gone or never recorded."""
-    last = next((e.get("phase") for e in reversed(evs) if e.get("kind") == "phase"), None)
-    if last in FINAL:
-        return last
-    up = liveness.alive(run_dir) if run_dir else None
-    if last == STANDING:
-        # a standing run is live while its process is there: no seat, its PR open
-        return "ended" if up is False else "standing"
-    return "running" if up else "ended"
-
-
-def _cost(evs, running=False):
-    s = usage.spent(evs)
-    passes = sum(1 for e in evs if e.get("kind") == "phase" and e.get("phase") == "opened")
-    return {"agent_min": round(s["minutes"]), "list_usd": s["usd"], "steps": s["steps"],
-            "wall_min": wall_minutes(evs, time.time() if running else None),
-            "restarts": max(0, passes - 1), "kept": sum(1 for e in evs if e.get("kind") == "seat-kept"),
-            "peak_context_tokens": s["peak_context_tokens"]}
-
-
-def _slices(run_id, evs):
-    """A wave's slices, each read from its own run: the newest slice run that names this wave."""
-    wave = _fact(evs, "opened", "ref") or ""
-    issues = [str(e.get("issue")) for e in evs if e.get("kind") == "slice" and e.get("state") == "started"]
-    newest = {}
-    for d in sorted(root().iterdir()):
-        if "-slice-" not in d.name or d.name < run_id[:15] or d.name[:8] > _days_after(run_id[:8], 5):
+def finish_of(events):
+    """The run's finish states as the journal holds them: the last `finish` event of each
+    state (record-published, run-complete or run-stopped, mergeable or not-mergeable), and
+    `state`, the furthest one reached."""
+    out = {"record": None, "run": None, "merge": None, "state": None}
+    for ev in events:
+        if ev.get("kind") != "finish":
             continue
-        opened = _fact(_events(d), "opened") or {}
-        ref = str(opened.get("ref") or "").lstrip("#")
-        if opened.get("wave") and ref in issues and str(opened.get("wave")) in (wave, wave.split("/")[-1]):
-            newest[ref] = d.name
-    rows = []
-    for n in dict.fromkeys(issues):
-        merged = any(e.get("kind") == "compose-merge" and str(e.get("issue")) == n for e in evs)
-        parked = next((e.get("why") for e in evs if e.get("kind") in ("compose-park",) and str(e.get("issue")) == n), None)
-        sub = summary(newest[n]) if n in newest else {}
-        rows.append({"issue": n, "run_id": newest.get(n), "title": sub.get("title") or f"Slice {n}",
-                     "p": 1 if merged else min(0.95, (sub.get("at") or 0) / len(RUN_LINE)),
-                     "state": "halt" if sub.get("needs") or parked else "", "merged": merged, "parked": parked,
-                     "works": sub.get("works"), "total": sub.get("total"), "where": "merged into the wave" if merged else sub.get("where"),
-                     "needs": sub.get("needs") or 0})
-    return rows
+        st = ev.get("state")
+        if st == "record-published":
+            out["record"] = ev.get("record")
+        elif st in ("run-complete", "run-stopped"):
+            out["run"] = ev.get("run")
+        elif st in ("mergeable", "not-mergeable"):
+            out["merge"], out["why"] = ev.get("merge"), ev.get("why")
+        out["state"] = st
+    return out
 
 
-def _days_after(yyyymmdd, days):
+def overlaid_findings(run_dir, until=None):
+    """Every review's findings overlaid by id in the order the reports were written, so a later review
+    that marks one fixed closes it and one it never mentions stays open; and the last review report.
+    `until` names a review seat: the overlay stops there."""
+    seats = Path(run_dir) / "seats"
+    by_id, last = {}, None
+    stop = seats / str(until) / "report.json" if until else None
+    reviews = [d for d in seats.iterdir() if d.name.startswith("review-") and (d / "report.json").exists()] \
+        if seats.exists() else []
+    if stop is not None and stop.exists():
+        reviews = [d for d in reviews if (d / "report.json").stat().st_mtime <= stop.stat().st_mtime]
+    # in the order the reports were written: a review seeded by hand carries any number
+    for d in sorted(reviews, key=lambda x: (x / "report.json").stat().st_mtime):
+        rep = _json(d / "report.json")
+        if rep is None:
+            continue
+        for f in rep.get("findings") or []:
+            if f.get("id"):
+                by_id[f["id"]] = f
+        # a claim a later read refuted leaves that read's findings; the earlier copy closes with it
+        for r in rep.get("refuted") or []:
+            if r.get("id") in by_id:
+                by_id[r["id"]] = dict(by_id[r["id"]], status="refuted")
+        last = rep
+    return list(by_id.values()), last
+
+
+CLOSED_FINDING = ("fixed", "refuted")
+
+
+def review_now(run_dir):
+    """The review as it stands across every read, or None when none ran: the last report, carrying every
+    finding any read raised with its latest status. The landing, the PR body, `hb where` and the page all
+    read this, so a narrow re-read never drops a finding an earlier read left open."""
+    found, last = overlaid_findings(run_dir)
+    return dict(last, findings=found) if last else None
+
+
+def open_stops(run_dir):
+    """What only the owner can answer, as the reviews hold it now: each finding of the owner's stop list
+    (`class: nonwaivable`) that no later read marked fixed or refuted, as its id line. It holds a granted
+    merge and prints under what needs the owner's ruling; the owner's own merge is the answer."""
+    from hb.runner import stops as stop_ids
+    found, _ = overlaid_findings(run_dir)
+    return [stop_ids.line(f["id"], f"nonwaivable {f['id']}: {f.get('summary') or f.get('title') or ''}".strip())
+            for f in found if f.get("class") == "nonwaivable" and f.get("status") not in CLOSED_FINDING]
+
+
+def _rel(path, evidence):
+    """A path as the page serves it, relative to the run's evidence folder, or None outside it."""
     try:
-        t = time.mktime(time.strptime(yyyymmdd, "%Y%m%d")) + days * 86400
+        return Path(path).resolve().relative_to(Path(evidence).resolve()).as_posix() if path else None
     except ValueError:
-        return "99999999"
-    return time.strftime("%Y%m%d", time.localtime(t))
+        return None
 
 
-def run(run_id, detail=True):
-    """Everything the run page shows for one run. Without `detail` the working seats are
-    not read: the board needs only the run's line."""
+def _list(facts, evidence):
+    """(items, dropped, receipts): from the worktree's list, its closes and the audit's rows while the
+    worktree stands, else as the last landing closed them."""
+    wt = facts.get("worktree")
+    if not (wt and Path(wt).is_dir()) and facts.get("landed"):
+        landed = facts["landed"]
+        return landed.get("items") or [], landed.get("dropped") or {}, landed.get("receipts") or []
+    audit_rows = (_json(evidence / "audit-here.json") or {}).get("rows") or []
+    if facts.get("opening") is None:
+        ask = facts.get("ask") or "the change in this worktree"
+        items, dropped = [{"item": "ASK", "kind": "code", "text": ask, "then": ask}], {}
+        measured = {r.get("item"): r for r in audit_rows}
+    else:
+        path = steps.list_path(wt) if wt else None
+        listed, dropped = steps.parse(path.read_text(encoding="utf-8")) if path and path.is_file() else (facts["opening"], {})
+        items = steps.items(listed, facts.get("cases"))
+        measured = steps.audited(items, audit_rows)
+    closes, receipts = facts.get("closes") or {}, []
+    for it in items:
+        row = closes.get(it["text"]) or measured.get(it["item"]) or steps.OPEN_ROW
+        receipts.append(dict(row, item=it["item"], receipt=row.get("receipt") or _rel(row.get("receipt_path"), evidence)))
+    return items, dropped, receipts
+
+
+def _tip(facts):
+    wt = facts.get("worktree")
+    return (gitops.head_of(wt) if wt and Path(wt).is_dir() else None) or facts.get("tip") or ""
+
+
+def _review(run_dir, evidence, evs):
+    receipt = _json(evidence / "review-here.json") or {}
+    found, last = overlaid_findings(run_dir)
+    if not receipt and not found:
+        return None
+    return {"tip": receipt.get("tip"), "goal_verdict": (last or {}).get("goal_verdict") or receipt.get("goal_verdict"),
+            "riding": receipt.get("riding") or [],
+            "findings": [{"id": f.get("id"), "severity": f.get("severity"), "status": f.get("status") or "open",
+                          "line": prbody.finding_line(f)} for f in found or receipt.get("findings") or []],
+            "readers": prbody.reader_lines(prbody.reads(evs)),
+            "seats": sorted(p.parent.name for p in (Path(run_dir) / "seats").glob("review-*/report.json"))}
+
+
+def _gates(evs):
+    """The gates the last landing booked at its tip: CI's checks by name, or the one UNMEASURED row."""
+    booked = next((e for e in reversed(evs) if e.get("kind") == "pr-tip"), None)
+    if not booked:
+        return {"tip": None, "lines": [NOT_BOOKED], "booked": None}
+    # booked: `pending` while the gate check has not concluded at the tip, `ci` once it has, `none` with no CI
+    return {"tip": booked.get("tip"), "lines": [prbody.gate_line(g) for g in booked.get("heavy") or []],
+            "booked": booked.get("booked")}
+
+
+def _audit(run_id, evidence, items):
+    receipt = _json(evidence / "audit-here.json")
+    if not receipt:
+        return None
+    rows = receipt.get("rows") or []
+    pics = pictures.relative(pictures.collect(evidence, rows, items))
+    url = lambda rel: _file(run_id, rel) if rel else None
+    return {"verdict": receipt.get("verdict"), "why": receipt.get("why"), "tip": receipt.get("tip"),
+            "rows": [{"item": r.get("item"), "state": r.get("state"), "seen": prbody.seen(r),
+                      "receipt": url(_rel(r.get("receipt_path"), evidence)),
+                      "red": url((pics.get(r.get("item")) or {}).get("red"))} for r in rows]}
+
+
+def _counts(rows):
+    return {"closed": sum(1 for r in rows if r["state"] in CLOSED and not r["open"]), "total": len(rows)}
+
+
+# the stages of a factory run, in the order a run reaches them
+STAGES = ("open", "build", "review", "audit", "land", "ci", "merge", "closeout", "demo")
+
+
+def _running(evs):
+    """The seats and engine steps the journal shows started and not ended, oldest first: what is running now.
+    A seat's rows share its key, an op's its own; a start with no later row under the key is still going."""
+    live = {}
+    for e in evs:
+        kind, key = e.get("kind"), e.get("key")
+        if kind not in ("seat", "op") or not key:
+            continue
+        if e.get("state") == "started":
+            live[(kind, key)] = {"what": e.get("seat") if kind == "seat" else str(key).split("@")[0], "kind": kind,
+                                 "since": e.get("ts")}
+        else:
+            live.pop((kind, key), None)
+    return list(live.values())
+
+
+# the deploy wait's fuse plus the demo seat's, in minutes: a film with no word for longer has no maker
+FILM_FUSE_MIN = 480
+FILMING = (None, "waiting-for-deploy", "filming")
+
+
+def _film(demo, closeout, last):
+    """The film's record as every reader sees it. One still being made whose maker left no word for
+    FILM_FUSE_MIN reads as not made, so no run waits on a film for ever."""
+    launched = bool(((closeout or {}).get("demo") or {}).get("launched"))
+    since = (demo or {}).get("ts") or last
+    if not launched or (demo or {}).get("verdict") not in FILMING or not since:
+        return demo
+    try:
+        idle = (datetime.now(timezone.utc) - datetime.fromisoformat(str(since).replace("Z", "+00:00"))).total_seconds() / 60
+    except ValueError:
+        return demo
+    if idle <= FILM_FUSE_MIN:
+        return demo
+    return dict(demo or {}, verdict="no-demo", why=f"the film's maker left no word after {since}; `hb demo-launch <run id>` "
+                                                   "films it again")
+
+
+def stage(v, evs):
+    """Where a run is, what it waits on and who acts next, from the same record everything else reads:
+    {stage, done, waiting, next, running}. `waiting` is `owner` (a finding only the owner decides, or a merge
+    the product's config does not grant), `ci` (the PR's checks have not concluded at the tip), `film` (the
+    demo is being made) or `session` (the next verb is the session's). `hb where`, the page and `hb wait`
+    read this and derive nothing of their own."""
+    landing, review, audit = v.get("landing") or {}, v.get("review"), v.get("audit")
+    finish = landing.get("finish") or {}
+    merged = next((e for e in reversed(evs) if e.get("kind") == "merge" and e.get("state") == "merged"), None)
+    closed, pr = v.get("closeout"), landing.get("pr")
+    booked = (v.get("gates") or {}).get("booked")
+    pending = bool(pr) and booked == "pending"
+    unfixed = [f for f in (review or {}).get("findings") or [] if f.get("status") not in CLOSED_FINDING]
+    serious = [f for f in unfixed if str(f.get("severity") or "P1").upper() in ("P0", "P1")]
+    # the film is being made from the closeout's start until its launch record reads a last word
+    filming = (bool(closed) and bool(((closed or {}).get("demo") or {}).get("launched"))
+               and (v.get("demo") or {}).get("verdict") in FILMING)
+    done = ["open"] + [s for s, ok in (("build", review or audit or pr or finish.get("state")), ("review", review),
+                                        ("audit", audit), ("land", pr or finish.get("state")),
+                                        ("ci", pr and booked == "ci"), ("merge", merged or closed),
+                                        ("closeout", closed), ("demo", closed and not filming)) if ok]
+    if closed:
+        at, waiting = "demo", "film" if filming else None
+        nxt = f"`hb wait {v['id']}` until the film is made, then show it to the owner" if filming else None
+    elif v.get("stops") and not merged:
+        at, waiting, nxt = "review", "owner", "the owner rules on " + ", ".join(s.split("]")[0].lstrip("[") for s in v["stops"])
+    elif merged:
+        at, waiting, nxt = "closeout", "session", f"`hb closeout {v['id']} --pr <N>`"
+    elif pr and pending:
+        at, waiting, nxt = "ci", "ci", f"`hb wait {v['id']}` until CI concludes at the tip, then `hb land`"
+    elif pr and finish.get("merge") == "eligible":
+        at, waiting, nxt = "merge", "owner", "the owner merges the PR, or `hb land` merges it where the config grants it"
+    elif pr:
+        at, waiting, nxt = "land", "session", "fix what holds the merge, then `hb land`"
+    elif not review:
+        at, waiting, nxt = "build", "session", "`hb review --here` when the work is ready to read"
+    elif serious:
+        at, waiting, nxt = "review", "session", "fix the open findings at P1, then `hb review --here`"
+    elif not audit:
+        at, waiting, nxt = "audit", "session", "`hb audit --here` when a screen or the model's answers changed, then `hb land`"
+    else:
+        at, waiting, nxt = "land", "session", "`hb land`"
+    return {"stage": at, "done": [s for s in STAGES if s in done], "waiting": waiting, "next": nxt, "running": _running(evs)}
+
+
+def run(run_id):
+    """Everything the record page shows for one factory run, or None when there is no such run."""
     d = root() / run_id
     evs = _events(d)
     if not evs:
         return None
-    opened = _fact(evs, "opened") or {}
-    kind = opened.get("beat") or "hotfix"
-    contract = _op(evs, "contract") or {}
-    items = contract.get("items") or []
-    state = _state(evs, d)
-    stops = _open_stops(d, evs, "next" if state == STANDING else "opened") if state in (STOPPED, "paused", STANDING) else []
-    final = _fact(evs, state) if state in FINAL or state == STANDING else {}
-    view = {"id": run_id, "kind": kind, "wave": opened.get("wave"), "ref": opened.get("ref"),
-            "title": (_changelog(d) if kind != "wave" else "") or contract.get("headline") or contract.get("goal")
-                     or opened.get("ref") or run_id,
-            "shots": _shots(d, run_id),
-            "issue": contract.get("issue"), "started": evs[0].get("ts"), "last": evs[-1].get("ts"), "state": state,
-            "pr": (final or {}).get("pr"), "stops": stops, "cost": _cost(evs, state == "running"),
-            "finish": reducer.finish_of(evs),
-            "launch": next((e.get("card") for e in evs if e.get("kind") == "launch"), None),
-            "decided": [e.get("text") for e in evs if e.get("kind") == "question"],
-            "activity": live.activity(evs),
-            "seats": live.seats(d, evs) if detail and state == "running" else [],
-            "first_screen": _json(d / "evidence" / "first-screen.json") if state in LANDED else None,
-            "closeout": _json(d / "evidence" / "closeout.json"),
-            "demo": _demo(d, run_id),
-            "second_reader": live.second_reader(evs)}
-    if kind == "wave":
-        last = next((e.get("phase") for e in reversed(evs) if e.get("kind") == "phase" and e.get("phase") in WAVE_AT), None)
-        at = float(len(WAVE_LINE)) if state in FINISHED else WAVE_AT.get(last, 0.2)
-        slices = _slices(run_id, evs)
-        view.update(line=WAVE_LINE, fan=0, at=at, lanes=[{"name": f"{s['issue']} {s['title']}", "p": s["p"], "state": s["state"]}
-                                                          for s in slices], slices=slices, minutes={})
-        for s in slices if detail else []:
-            sd = root() / s["run_id"] if s.get("run_id") and not s.get("merged") else None
-            sevs = _events(sd) if sd else []
-            if sevs and _state(sevs, sd) == "running":
-                view["seats"] += [dict(p, role=f"Slice {s['issue']}, {p['role']}") for p in live.seats(sd, sevs)]
-        view["stops"] = stops
-        view["needs"] = len(stops) + sum(s["needs"] for s in slices)
-    else:
-        at, minutes, lanes, _ = timeline.walk(evs)
-        line = RUN_LINE[:-1] + ["Merge into wave"] if opened.get("wave") else RUN_LINE
-        view.update(line=line, fan=3, at=at, lanes=lanes or [{"name": "Reviewer", "p": 0, "state": ""}], minutes=minutes,
-                    needs=len(stops))
-    # a standing run halts only on a stop a step raised; otherwise it waits on the chat or the merge
-    view["halt"] = state in HALTED or (state == STANDING and bool(stops))
-    view["steps"] = timeline.collect(d, evs, kind, running=state == "running") if detail else []
-    view["now"] = time.time()
-    view["items"] = _receipts(d, evs, items)
-    view["works"] = sum(1 for r in view["items"] if r["state"] == "WORKS")
-    view["total"] = len(view["items"])
-    if kind == "wave" and not view["total"]:
-        view["works"] = sum(s["works"] or 0 for s in view["slices"])
-        view["total"] = sum(s["total"] or 0 for s in view["slices"])
-    if view["closeout"]:
-        view["stops"], view["needs"], view["halt"] = [], 0, False
-    i = min(int(view["at"]), len(view["line"]) - 1)
-    view["where"] = "Merged and cleaned up" if view["closeout"] else STANDING_WORDS if state == "standing" \
-        else "PR open" if view["pr"] else view["line"][i]
-    if state == PAUSED_LIMIT:
-        # nobody answers a usage limit: the card says when the plan is back, not that it needs you
-        view["limit"] = (final or {}).get("resets") or "unknown"
-        view["where"] = f"paused: usage limit, resets {view['limit']}"
-    if view["closeout"]:
-        view["state"] = "closed"
-    return view
-
-
-_SUMMARY = {}
-ROW_KEYS = ("id", "kind", "wave", "ref", "title", "state", "where", "works", "total", "needs", "at", "pr", "started", "last", "cost")
-
-
-def row_of(run_id):
-    """The board's line for a run, read now: its summary, its own open questions and what
-    its seats spent by day."""
-    d = root() / run_id
-    v = run(run_id, detail=False)
-    if not v:
-        return {}
-    return {**{k: v[k] for k in ROW_KEYS}, "asks": len(v["stops"]), "usage": usage.of(d, _events(d)),
-            "shipped": bool(v["closeout"]), "film": bool((v["demo"] or {}).get("video"))}
-
-
-def summary(run_id):
-    """The board's line for a run, kept while its journal and its process are unchanged."""
-    d = root() / run_id
-    try:
-        st = (d / "journal.jsonl").stat()
-    except OSError:
-        return {}
-    hit = _SUMMARY.get(run_id)
-    up = liveness.alive(d)
-    # the closeout and the film land after the journal's last line, so their folder is in the stamp
-    after = [(d / "evidence" / n).stat().st_mtime_ns for n in ("closeout.json", "demo") if (d / "evidence" / n).exists()]
-    stamp = (st.st_mtime_ns, st.st_size, up, tuple(after))
-    # a run with no pid record reads its state from the clock, so it is read again each time
-    if hit and hit[0] == stamp and (up is not None or hit[1].get("state") != "running"):
-        return hit[1]
-    row = row_of(run_id)
-    if row:
-        _SUMMARY[run_id] = (stamp, row)
-    return row
-
-
-HOME_FINISHED = 60
-
-
-def card(run_id):
-    """A live run as the home shows it: its seats, actions and questions; its step list is
-    its own page's."""
-    v = run(run_id)
-    if v:
-        v.pop("steps", None)
-    return v
-
-
-def placed(rows):
-    """Which runs the home shows in full, newest first: every run whose process is there,
-    and every run stopped on a question of its own that no later run of the same ref has
-    taken over. A slice inside a wave shows inside its wave unless it waits on an answer."""
-    out, later = [], set()
+    facts = fold(evs)
+    evidence = d / "evidence"
+    tip = _tip(facts)
+    items, dropped, receipts = _list(facts, evidence)
+    rows = prbody.step_rows(items, receipts, tip)
     for r in rows:
-        key = (r.get("kind"), str(r.get("ref") or r["id"]))
-        if (r["state"] in ("running", "standing") and not r.get("wave")) or (r.get("asks") and key not in later):
-            out.append(r)
-        later.add(key)
-    return out
+        r["receipt"] = _file(run_id, r["receipt"]) if r.get("receipt") else None
+    fs = _json(evidence / "first-screen.json") or {}
+    v = {"id": run_id, "kind": facts.get("beat"), "slug": facts.get("slug"), "branch": facts.get("branch"),
+         "worktree": facts.get("worktree"), "base_sha": facts.get("base_sha"), "tip": tip, "ask": facts.get("ask"),
+         "contract": (facts.get("contract") or {}).get("manifest"), "studio": (facts.get("contract") or {}).get("studio"),
+         "started": evs[0].get("ts"), "last": evs[-1].get("ts"),
+         "opening": facts.get("opening"), "steps": rows, "dropped": dropped, **_counts(rows),
+         "decisions": firstscreen.decision_lines(facts.get("decisions")),
+         "measures": [str(x) for x in facts.get("measures") or []],
+         "review": _review(d, evidence, evs), "gates": _gates(evs), "audit": _audit(run_id, evidence, items),
+         "stops": open_stops(d), "thread": facts.get("thread"), "session": facts.get("session"),
+         "issues": facts.get("issues") or [], "title": facts.get("title"),
+         "engines": facts.get("engines") or [facts.get("harness")],
+         "landing": {"changelog": facts.get("changelog") or [], "pr": facts.get("pr"), "finish": finish_of(evs),
+                     "record_url": facts.get("record_url"), "verdict": fs.get("verdict"), "why": fs.get("why"),
+                     "score": fs.get("score"),
+                     "pr_body": _file(run_id, "pr-body.md") if (evidence / "pr-body.md").is_file() else None},
+         "closeout": _json(evidence / "closeout.json")}
+    v["demo"] = _film(_json(evidence / "demo" / "launch.json"), v["closeout"], evs[-1].get("ts"))
+    return dict(v, **stage(v, evs))
 
 
-def compose(rows, cards, now=None):
-    """The home from every run's line, newest first, and the cards of the placed ones."""
-    top = [r for r in rows if not r.get("wave")]
-    shown = placed(rows)
-    ids = {r["id"] for r in shown}
-    live_runs = [cards[r["id"]] for r in shown if cards.get(r["id"])]
-    now = now or time.time()
-    week_ago = time.strftime("%Y%m%d", time.gmtime(now - 7 * 86400))
-    week = [s for s in rows if s["id"][:8] >= week_ago]
-    return {"live": live_runs, "finished": [r for r in top if r["id"] not in ids][:HOME_FINISHED],
-            "needs": sum(len(v.get("stops") or []) for v in live_runs), "usage": usage.meters(rows, now),
-            "week": {"finished": sum(1 for s in week if s["state"] in LANDED and s["state"] != STANDING and not s.get("wave")),
-                     "agent_min": sum(s["cost"]["agent_min"] for s in week),
-                     "list_usd": round(sum(s["cost"]["list_usd"] for s in week))},
-            "now": now}
+# a run with no event for this long is listed as quiet: open, and nobody is driving it
+QUIET_AFTER_DAYS = 3
+CARD = ("id", "slug", "branch", "worktree", "tip", "closed", "total", "started", "last", "stage", "done", "waiting",
+        "next", "running", "stops", "thread", "session", "issues", "ask")
 
 
-def rows_all():
-    names = sorted((d.name for d in root().iterdir() if d.is_dir()), reverse=True)
-    return [s for s in (summary(n) for n in names) if s]
+def card(v):
+    """One run as the map shows it: where it stands, what it waits on, and who drives it."""
+    landing = v["landing"]
+    words = v.get("title") or next(iter(landing["changelog"]), None) or v.get("ask") or v.get("slug") or v["id"]
+    return {k: v.get(k) for k in CARD} | {
+        "title": str(words), "left": [s for s in STAGES if s not in v["done"]], "finish": landing["finish"]["state"],
+        "pr": landing["pr"], "closed_out": bool(v["closeout"]), "film": (v.get("demo") or {}).get("verdict"),
+        "states": [s.get("state") if not s.get("open") else "OPEN" for s in v.get("steps") or []]}
 
 
-def home():
-    """The owner's one address, read now. The page server serves the watcher's copy."""
-    rows = rows_all()
-    return compose(rows, {r["id"]: card(r["id"]) for r in placed(rows)})
+def home(recent=6):
+    """The factory runs of one product: `live`, each open run touched in the last days, the most recent first;
+    `quiet`, how many open runs nobody has touched since; `finished`, the last few closed out."""
+    live, quiet, done = [], 0, []
+    cutoff = time.time() - QUIET_AFTER_DAYS * 86400
+    for d in root().iterdir() if root().is_dir() else []:
+        journal = d / "journal.jsonl"
+        if not journal.is_file():
+            continue
+        closed = d / "evidence" / "closeout.json"
+        if closed.is_file():
+            done.append((closed.stat().st_mtime, d.name))
+        elif journal.stat().st_mtime >= cutoff:
+            live.append(d.name)
+        else:
+            with open(journal, encoding="utf-8") as f:
+                quiet += any(f'"{beat}"' in f.readline() for beat in FACTORY)
+    rows = lambda cards: sorted((c for c in cards if c), key=lambda r: str(r["last"] or ""), reverse=True)
+    return {"live": rows(_card_of(name) for name in live), "quiet": quiet,
+            "finished": rows(_closed_card(str(root()), name, _stamp(root() / name)) for _, name in sorted(done, reverse=True)[:recent])}
 
 
+def _card_of(name):
+    v = run(name)
+    return card(v) if v and v.get("kind") in FACTORY else None
+
+
+def _stamp(d):
+    """When a closed-out run last changed: its journal, its closeout and its film's record."""
+    return tuple(p.stat().st_mtime_ns if p.is_file() else 0
+                 for p in (d / "journal.jsonl", d / "evidence" / "closeout.json", d / "evidence" / "demo" / "launch.json"))
+
+
+@functools.lru_cache(maxsize=256)
+def _closed_card(runs, name, stamp):
+    """A closed-out run's card, read once per change: the map asks every few seconds and such a run is still."""
+    return _card_of(name)

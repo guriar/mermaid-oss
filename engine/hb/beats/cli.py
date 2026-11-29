@@ -11,17 +11,17 @@ from hb.beats.worktrees import cmd_branch_gc, cmd_tidy, cmd_worktree_gc
 from hb.record.page import cmd_page, register as _page_register
 from hb.beats.closeout import cmd_closeout, register as _closeout_register
 from hb.beats.demo import cmd_demo_launch, register as _demo_launch_register
+from hb.beats.wait import cmd_wait, register as _wait_register
 from hb.contract.rules import cmd_contract, register as _contract_register
 from hb.record.sittings import cmd_sittings, register as _sittings_register
+from hb.record.manager_notes import cmd_changelog, register as _changelog_register
 from hb.venue.venue import cmd_venue, register as _venue_register
 from hb.rig.rig import cmd_rig, register as _rig_register
 from hb.venue.devshops import cmd_shops as cmd_dev_venues, register_verb as _dev_venues_register
-from hb.beats.run import cmd_run, register_run
 from hb.beats import here as _here
+from hb.beats import migrations as _migrations
+from hb.beats import revert as _revert
 from hb.beats import verbs
-
-
-                                     # design and review stay legal for older records
 
 
 # ── main ──────────────────────────────────────────────────────────────────
@@ -55,10 +55,9 @@ def main():
     s.add_argument("--timeout-min", type=int, default=45)
 
     s = sub.add_parser("deploy-watch"); s.add_argument("--timeout-min", type=int, default=20)
-    s.add_argument("--sha", default="", help="merge SHA, pins the run (required under concurrent waves)")
+    s.add_argument("--sha", default="", help="merge SHA, pins the run (required when merges land close together)")
     s.add_argument("--branch", default="",
-                   help="the ref the Deploy run was dispatched on (a wave branch for the "
-                        "pre-merge composed drive); default: the default branch")
+                   help="the ref the Deploy run was dispatched on; default: the default branch")
 
 
     s = sub.add_parser("worktree-gc", help="sweep merged-branch worktrees (dry-run unless --apply)")
@@ -85,10 +84,10 @@ def main():
                                   "is a DIFFERENT cause from (lifts the duplicate refusal)")
     s.add_argument("--type", help=f"add/retype: one of {_DOCKET_TYPES}")
     s.add_argument("--lane", help=f"add (REQUIRED, docket/v3) / retype / list: one of {_DOCKET_LANES}. "
-                                  "hotfix = one territory, no migration/dep/request-field/auth "
-                                  "change, no mock; slice = known shape, fails a hotfix gate; "
-                                  "sitting = taste or a new surface; ruling = RULE/CALL only "
-                                  "(set automatically for those types)")
+                                  "finding = a cause for the product's one findings list; factory = "
+                                  "an outcome a factory run takes; sitting = taste or a new surface; "
+                                  "ruling = RULE/CALL only (set automatically for those types); "
+                                  "rig = the harness or its tooling")
     s.add_argument("--cause", help="add (REQUIRED, docket/v3) / retype: the MEASURED cause, a "
                                    "file:line, a probe result, a driven behavior. WHY it happens, "
                                    "never what the owner sees (that is --plain)")
@@ -102,21 +101,19 @@ def main():
     s.add_argument("--title"); s.add_argument("--body"); s.add_argument("--rec")
     s.add_argument("--plain", help="add: REQUIRED, what the owner would notice, the cost of doing nothing, "
                                    "and the recommendation, in plain words")
-    s.add_argument("--wave"); s.add_argument("--discovered-by", dest="discovered_by")
+    s.add_argument("--discovered-by", dest="discovered_by")
     s.add_argument("--id"); s.add_argument("--verdict", help=f"one of {_DOCKET_VERDICTS}")
     s.add_argument("--note"); s.add_argument("--revisit", help="REQUIRED with --verdict parked")
-    s.add_argument("--legacy-id", dest="legacy_id")
-    s.add_argument("--action-file", dest="action_file",
-                   help="path to a prepared action (draft issue body / ADR text / slice spec)")
     s.add_argument("--status", help="list: filter by status")
 
 
     s = sub.add_parser("ledger", help="the delivery ledger, receipt (append one "
-                                      "row to the slice's receipts.jsonl) | append "
-                                      "(SINGLE WRITER: a wave's receipts -> the "
-                                      "tracked JSONL) | query | validate")
-    s.add_argument("op", choices=["receipt", "append"])
-    s.add_argument("--issue"); s.add_argument("--wave"); s.add_argument("--slug")
+                                      "row to the run's receipts.jsonl) | append "
+                                      "(the named runs' receipts -> the run's own "
+                                      "runs/<run>.jsonl, rewritten whole) | fold "
+                                      "(/promote: every merged run's record rows -> paths.ledger_file)")
+    s.add_argument("op", choices=["receipt", "append", "fold"])
+    s.add_argument("--issue"); s.add_argument("--slug")
     s.add_argument("--item"); s.add_argument("--rev", type=int)
     s.add_argument("--state", help=f"one of {_LEDGER_STATES}")
     s.add_argument("--substate", help="BROKEN: failed|mismatch|not-built|infeasible "
@@ -124,10 +121,6 @@ def main():
                                       "stack-failed")
     s.add_argument("--ruling", help="DIVERGED: the docket id asking the owner "
                                     "to rule between the manifest and what was built")
-    s.add_argument("--anchor", help="the wave's anchor issue. append: its receipts file "
-                                    "(a composed drive filing on the anchor) is read too. "
-                                    "receipt: REQUIRED for a G<n> item: the id is checked "
-                                    "against the anchor's `## GOAL` block, not the manifest")
     s.add_argument("--sha", help="the commit SHA the row was MEASURED at")
     s.add_argument("--venue", help="receipt: the venue id the item was driven on (hb venue up)")
     s.add_argument("--evidence", action="append",
@@ -152,43 +145,45 @@ def main():
                         "receipt; never probed. Absent, the row names no served commit.")
     s.add_argument("--widths", help="receipt: the viewport widths driven "
                                     "(default 375,1280)")
-    s.add_argument("--timeout", type=int, help="receipt: /version probe timeout s")
-    s.add_argument("--venue-url", dest="venue_url",
-                   help="receipt: the URL that was ACTUALLY DRIVEN (the "
-                        "slice's own venue). env_identity is probed from THIS "
-                        "url's /version, never from the deployed tier's address. "
-                        "Absent, env identity is UNMEASURED and the receipt says so.")
-    s.add_argument("--source", choices=["slice", "composed"],
-                   help="receipt: which drive produced this row (default slice). "
-                        "`append` resolves a composed row over a slice row for the "
-                        "same item id.")
     s.add_argument("--declared-out", dest="declared_out",
                    help="receipt: file UNMEASURED/not-driven for an item declared "
-                        "out of the wave, with this REASON, without tenant or evidence "
+                        "out of the run, with this REASON, without tenant or evidence "
                         "(demanding attribution for an absence forces fabrication)")
     s.add_argument("--issues",
                    help="append: comma-separated issue numbers whose receipts files to fold")
+    s.add_argument("--run", help="append: the run id whose own file under runs/ the rows are written to")
+    s.add_argument("--to", help="append: the file the run's rows are written to instead (the landing's: its record)")
+    s.add_argument("--write", action="store_true",
+                   help="fold: append the merged runs' rows to paths.ledger_file and remove the run files; without it, print")
+    s.add_argument("--head", help="fold: the release's head; a record's rows fold when booked at a commit it carries "
+                                  "(default origin/<branches.landing>)")
+    s.add_argument("--hold", action="append", type=int, metavar="N",
+                   help="fold: a PR the owner held back from this release, whose run's rows stay out (repeatable)")
 
 
     # seams that register their own verbs
     _venue_register(sub)
     _rig_register(sub)
     _dev_venues_register(sub)
-    register_run(sub)
     _here.register(sub)
+    _migrations.register(sub)
+    _revert.register(sub)
     _page_register(sub)
     _closeout_register(sub)
     _demo_launch_register(sub)
+    _wait_register(sub)
     _contract_register(sub)
     _sittings_register(sub)
+    _changelog_register(sub)
 
     verbs.check_registered(sub)
     a = ap.parse_args()
     {
      "venue": cmd_venue, "rig": cmd_rig, "venues": cmd_dev_venues,
      "ci-watch": cmd_ci_watch, "deploy-watch": cmd_deploy_watch, "gh": cmd_gh,
-     "worktree-gc": cmd_worktree_gc, "tidy": cmd_tidy, "page": cmd_page, "closeout": cmd_closeout, "demo-launch": cmd_demo_launch, "contract": cmd_contract, "sittings": cmd_sittings, "docket": cmd_docket,
+     "worktree-gc": cmd_worktree_gc, "tidy": cmd_tidy, "page": cmd_page, "closeout": cmd_closeout, "demo-launch": cmd_demo_launch, "wait": cmd_wait, "contract": cmd_contract, "sittings": cmd_sittings, "changelog": cmd_changelog, "docket": cmd_docket,
      "run-gate": cmd_run_gate, "branch-gc": cmd_branch_gc,
      "ledger": cmd_ledger,
-     "run": cmd_run, "worktree": _here.cmd_worktree, "review": _here.cmd_review,
-     "audit": _here.cmd_audit, "land": _here.cmd_land}[a.cmd](a)
+     "worktree": _here.cmd_worktree, "review": _here.cmd_review,
+     "audit": _here.cmd_audit, "decide": _here.cmd_decide, "amend": _here.cmd_amend, "state": _here.cmd_state, "where": _here.cmd_where, "suite": _here.cmd_suite, "land": _here.cmd_land,
+     "rehearse-migrations": _migrations.cmd_rehearse_migrations, "revert": _revert.cmd_revert}[a.cmd](a)

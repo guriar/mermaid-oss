@@ -7,7 +7,9 @@ battery through one contract (docs/battery-contract.md): the runner command the 
 `harness-config.json` names under `battery.command`, given the case set, the venue and k,
 prints one JSON line per case try and one summary line. The harness checks that output
 against the contract (every case, exactly k tries each, every case the set held last time)
-and grades pass^k against the item's bar (`pass_rate`, default DEFAULT_RATE).
+and grades pass^k against the item's bar (`pass_rate`, default DEFAULT_RATE). A factory's audit hands the runner k=1 and
+only the cited cases its change adds or rewrites (`changed_ids`), each once in the run: a golden case
+is one try on the owner's start, never repeated automatically.
 
 A runner crash, a rate limit, a timeout or malformed output is an environment signature
 (hb.run.verdict, `battery-runner`), never BROKEN. A model item with no `battery:`, no runner
@@ -20,6 +22,7 @@ product red until the golden set holds it. Every run, score and find is a journa
 reducer folds; scores live in the record (`battery-scores.json`), and the previous score is
 read only from a record with the same case set, k and cases, on this branch's lineage.
 """
+import fnmatch
 import json
 import re
 import shlex
@@ -36,6 +39,8 @@ SCORES_FILE = "battery-scores.json"
 EXIT_RAN, EXIT_ENVIRONMENT, EXIT_UNKNOWN_SET = 0, 3, 4
 # a model item that declares no rate is held to the floor the sittings file
 DEFAULT_RATE = "4/5"
+# a golden case is one try, never repeated automatically
+ONE_TRY = 1
 
 
 def is_model(item):
@@ -104,7 +109,7 @@ def parse_output(text):
 def validate(cases, summary, k, known):
     """{case: [try ok, ...]} once the output holds what the contract promises: at least one
     case, as many as the summary says, exactly k tries each (`k` asked, else the summary's),
-    no try the runner marked rate limited, and every case of `known` (the set's cases on its
+    no try the runner marked rate limited, and every case of `known` (the cases it was handed, or the set's cases on its
     last record). Raises ValueError naming what is missing; a runner that drops an errored
     case would otherwise raise pass^k."""
     by_case = {}
@@ -122,7 +127,7 @@ def validate(cases, summary, k, known):
         raise ValueError(f"k is {want} and these cases ran another count of tries: {', '.join(short[:5]) or 'all'}")
     dropped = sorted(set(known or []) - set(by_case))
     if dropped:
-        raise ValueError(f"cases the set held on its last record are missing: {', '.join(dropped[:5])}")
+        raise ValueError(f"cases the runner was handed, or the set held on its last record, are missing: {', '.join(dropped[:5])}")
     return by_case
 
 
@@ -154,27 +159,24 @@ def _no_battery(j, item, venue, code, why, evidence=None, exit_code=None):
                 evidence=evidence or []), {}
 
 
-def new_only(c):
-    """True when the battery runs only the golden cases a change adds, once at the audit
-    (`battery.scope: new`): the owner's bound on model spend (Q4)."""
-    return str(((c or {}).get("battery") or {}).get("scope") or "") == "new"
+def cited_ids(item, owed=True):
+    """The golden case ids a model item cites: under `golden` the cases it is proven by, and under
+    `golden_owed` the ones the run writes; the only ones the battery may run for it."""
+    item = item or {}
+    return [str(i) for i in list(item.get("golden") or []) + list(item.get("golden_owed") or [] if owed else [])]
 
 
-def new_case_ids(wt, c, base_sha, set_id):
-    """The case ids of `set_id` the golden file holds at the tip and not at `base_sha`, sorted;
-    None when there is no golden file to read."""
+def unknown_golden_ids(wt, c, items, owed_ok=True):
+    """One problem line per model item citing a golden id the product's golden file does not
+    hold; none when the product names no golden file. A case the run owes may be absent while the
+    run is open (`owed_ok`), and the landing asks again with it False."""
     path = golden_path(wt, c)
-    if not path or not path.is_file() or not base_sha:
-        return None
-    tip, _, _ = _read_golden(path)
-    rc, text, _ = gitops.git(wt, "show", f"{base_sha}:{path.relative_to(Path(wt)).as_posix()}")
-    try:
-        base = json.loads(text) if rc == 0 and text.strip() else {}
-    except ValueError:
-        base = {}
-    had = {case.get("id") for case in base.get("cases") or []}
-    return sorted(case["id"] for case in tip.get("cases") or []
-                  if case.get("family") == set_id and case.get("id") not in had)
+    if not path or not path.is_file():
+        return []
+    known = {case.get("id") for case in golden_cases(path, wt, c)}
+    return [f"{it.get('item') or it.get('id')} cites golden case {i}, which is not in {path.name} or its territories"
+            + (" yet; the run owes it" if i in (it.get("golden_owed") or []) else "")
+            for it in items for i in cited_ids(it, owed=not owed_ok) if i not in known]
 
 
 def _argv(cmd, item, venue, k, out_dir):
@@ -195,7 +197,7 @@ def _names_unknown_set(text, set_id):
 
 
 def run_one(j, c, item, venue, wt, evidence, timeout_min, base_sha):
-    """(receipt row, {case: say}) for one model item: the runner run once under admission,
+    """(receipt row, {case: say}) for one model item: the runner run once,
     its output kept under the evidence folder, checked against the contract, graded, and the
     `battery-run` event written."""
     if not case_set(item):
@@ -205,14 +207,13 @@ def run_one(j, c, item, venue, wt, evidence, timeout_min, base_sha):
         return _no_battery(j, item, venue, "no runner", f"the product names no battery runner (harness-config `battery.command`); "
                                            f"case set {case_set(item)} was not run")
     if item.get("ids") is not None and not item["ids"]:
-        return _no_battery(j, item, venue, "no new cases", f"the change adds no golden case to set {case_set(item)}; "
-                           "the battery runs only the cases a change adds")
+        return _no_battery(j, item, venue, "no cited cases", f"the item cites no golden case of set {case_set(item)} "
+                           "(`golden:`); the battery runs only the cases an item cites")
     out_dir = Path(evidence or j.dir / "evidence") / "battery" / item["item"]
     out_dir.mkdir(parents=True, exist_ok=True)
     k = item.get("k") or ((c or {}).get("battery") or {}).get("k")
     t0 = time.time()
-    rc, o, e = hbcall.call(_argv(cmd, item, venue, k, out_dir), cwd=wt, timeout=timeout_min * 60,
-                           kind="battery", holder=f"{j.run_id} battery {item['item']}", c=c, note=j.append)
+    rc, o, e = hbcall.call(_argv(cmd, item, venue, k, out_dir), cwd=wt, timeout=timeout_min * 60)
     (out_dir / "runner.out").write_text(o or "", encoding="utf-8")
     (out_dir / "runner.err").write_text(e or "", encoding="utf-8")
     took = round((time.time() - t0) / 60, 2)
@@ -227,8 +228,8 @@ def run_one(j, c, item, venue, wt, evidence, timeout_min, base_sha):
     if rc != EXIT_RAN:
         kind = {EXIT_ENVIRONMENT: "rate limited or the venue unreachable", 124: "timed out", 2: "refused its arguments"}.get(rc, "crashed")
         return failed(f"{kind} (exit {rc}): {(e or o)[-200:]}", exit=rc)
-    # a run of the added cases alone is not the whole set, so no earlier record's cases are owed
-    known = None if item.get("ids") else (last_record(wt, case_set(item), base_sha) or {}).get("case_ids")
+    # a run of the cited cases owes every case it was handed; a whole set owes the cases its last record held
+    known = item["ids"] if item.get("ids") else (last_record(wt, case_set(item), base_sha) or {}).get("case_ids")
     try:
         cases, summary = parse_output(o)
         score = grade(validate(cases, summary, k, known), cases, summary, item, k)
@@ -251,19 +252,6 @@ def run_all(j, c, items, venue, wt, evidence, timeout_min, base_sha):
     the discovery brief can list the golden cases the battery holds."""
     return {it["item"]: run_one(j, c, it, venue, wt, evidence, timeout_min, base_sha)
             for it in items or [] if is_model(it)}
-
-
-def golden_rows(items, scores):
-    """Each model item with the golden cases the battery holds for it, for the discovery seat."""
-    rows = []
-    for it in items or []:
-        if not is_model(it):
-            continue
-        row, says = scores.get(it["item"], (None, {}))
-        rows.append({"item": it["item"], "case_set": case_set(it) or None, "act": it.get("then"),
-                     "battery": (row or {}).get("observed") or "not run",
-                     "golden_cases": [f"{cid}: {s}" for cid, s in sorted(says.items())] or "none listed"})
-    return rows
 
 
 def fold(rows, items, scores, j, finds=None):
@@ -310,58 +298,54 @@ def _read_golden(path):
     return json.loads(text), text, newline
 
 
-def golden_says(wt, c, set_id):
-    """{case id: the user's words} for every frozen case of a set, read from the golden file."""
-    path = golden_path(wt, c)
-    if not set_id or not path or not path.exists():
-        return {}
+def golden_cases(path, wt=None, c=None):
+    """Every frozen case: the golden file's own `cases`, those of each territory file beside it under
+    `territories/`, and those of each file `battery.cases` names (a glob from the repo root), which is
+    where a product that keeps its cases beside their code puts them."""
     golden, _, _ = _read_golden(path)
-    return {case["id"]: " / ".join(s["say"] for s in case.get("steps") or [] if s.get("say"))
-            for case in golden.get("cases") or [] if case.get("family") == set_id}
+    cases = list(golden.get("cases") or [])
+    files = sorted((path.parent / "territories").glob("*.json"))
+    files += sorted(Path(wt).glob(_cases_glob(c))) if wt and _cases_glob(c) else []
+    for f in files:
+        cases += json.loads(f.read_text(encoding="utf-8")).get("cases") or []
+    return cases
 
 
-def _proposed_case(find):
-    words = re.sub(r"[^a-z0-9]+", "-", find["said"].lower()).strip("-")[:60]
-    return {"id": f"proposed-{words}", "family": find["set"], "shape": "one-act", "shop_state": "shop-as-born",
-            "steps": [{"say": find["said"]}], "expect": {}, "origin": "discovery find", "note": find["wrong"],
-            "status": "proposed"}
+def _cases_glob(c):
+    return str(((c or {}).get("battery") or {}).get("cases") or "").strip()
 
 
-def propose_golden(finds, wt, c):
-    """(written count, why) after appending each find that names a case set to the golden file's
-    `proposed` list under that set, never to the frozen `cases`; the reviewer accepts them. A file
-    the harness cannot rewrite byte for byte is left alone, so a frozen case never moves."""
+def changed_ids(wt, c, base_sha):
+    """The ids of the golden cases this change adds or rewrites: every case of the golden file and its
+    territories that reads otherwise at the base. None when the product names no golden file, so
+    nothing tells a kept case from a new one."""
     path = golden_path(wt, c)
-    if not path or not path.exists():
-        return 0, "the product names no golden file (harness-config `battery.golden`)"
-    golden, text, newline = _read_golden(path)
-    second_line = (text.split("\n") + [""])[1]
-    indent = len(second_line) - len(second_line.lstrip(" ")) or 1
-    if json.dumps(golden, indent=indent, ensure_ascii=False) + "\n" != text:
-        return 0, f"{path.name} is not in the shape json.dumps writes, so rewriting it would move frozen cases"
-    proposed = golden.setdefault("proposed", {})
-    # the product may write `proposed` as one flat list; the engine reads either shape and
-    # never crashes a run on a bookkeeping step
-    if isinstance(proposed, list):
-        held = {case["id"] for case in golden.get("cases") or []} | {case.get("id") for case in proposed}
-        add = lambda _set, case: proposed.append(case)
-    else:
-        held = {case["id"] for case in golden.get("cases") or []} | {case["id"] for cases in proposed.values() for case in cases}
-        add = lambda set_id, case: proposed.setdefault(set_id, []).append(case)
-    written = 0
-    for find in finds or []:
-        if not find.get("set"):
+    if not path or not path.is_file():
+        return None
+    rel = Path(str(((c or {}).get("battery") or {}).get("golden"))).as_posix()
+    before = []
+    names = [rel] + _listed(wt, base_sha, f"{Path(rel).parent.as_posix()}/territories/")
+    if _cases_glob(c):
+        rc, tracked, _ = gitops.git(wt, "ls-tree", "-r", "--name-only", base_sha)
+        names += [n.strip() for n in (tracked or "").splitlines() if rc == 0 and fnmatch.fnmatch(n.strip(), _cases_glob(c))]
+    for name in names:
+        rc, text, _ = gitops.git(wt, "show", f"{base_sha}:{name}")
+        try:
+            before += (json.loads(text) if rc == 0 else {}).get("cases") or []
+        except ValueError:
             continue
-        case = _proposed_case(find)
-        if case["id"] in held:
-            continue
-        add(find["set"], case)
-        held.add(case["id"])
-        written += 1
-    if written:
-        out = json.dumps(golden, indent=indent, ensure_ascii=False) + "\n"
-        path.write_bytes(out.replace("\n", newline).encode("utf-8"))
-    return written, None
+    labels = set(((c or {}).get("battery") or {}).get("labels") or [])
+
+    def checked(case):  # a label (`battery.labels`) describes a case; changing it changes nothing the case checks
+        return {k: v for k, v in case.items() if k not in labels} if isinstance(case, dict) else case
+
+    was = {case.get("id"): checked(case) for case in before}
+    return {case.get("id") for case in golden_cases(path, wt, c) if was.get(case.get("id")) != checked(case)}
+
+
+def _listed(wt, sha, folder):
+    rc, names, _ = gitops.git(wt, "ls-tree", "--name-only", sha, folder)
+    return [n.strip() for n in (names or "").splitlines() if n.strip().endswith(".json")] if rc == 0 else []
 
 
 # ── scores in the record ─────────────────────────────────────────────────────

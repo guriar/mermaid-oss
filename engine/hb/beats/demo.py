@@ -19,7 +19,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from hb.rig.common import HB_ENTRY, canon, cfg, now_iso, out, report_text
+from hb.rig.common import HB_ENTRY, _unlink_reparse_points, canon, cfg, now_iso, out, report_text
 from hb.rig import gitops
 from hb.venue import adapter
 from hb.venue import devshops
@@ -106,17 +106,48 @@ def provision_venue(run_id, provision=None):
     return dict(line, tenant_id=receipt["tenant_id"]), receipt
 
 
+def local_venue(run_id, sha):
+    """(venue record, tree, why): a fresh venue of the product stood from `sha` in a throwaway detached worktree,
+    for a product with no deployed tier; the seat films what the venue's own seed holds, and nothing else."""
+    tree = canon() / ".context" / "demo-trees" / run_id
+    if not tree.exists():
+        rc, _o, err = gitops.git(canon(), "worktree", "add", "--detach", str(tree), sha)
+        if rc != 0:
+            return None, None, f"no tree at the merge commit {sha[:9]}: {err.strip()[:200]}"
+    name = f"demo-{run_id}".lower()
+    rec, why = adapter.up(name, tree)
+    if not rec:
+        return None, tree, why
+    return dict(rec, name=name, local=True), tree, None
+
+
+def local_down(venue, tree):
+    """The local venue down and its throwaway tree removed; what was left, if anything. Every linked folder in
+    the tree goes first, as a link, so the remove can never follow one into what it points at."""
+    adapter.down(venue["name"]) if venue else None
+    if tree is None or not tree.exists():
+        return None
+    _unlink_reparse_points(Path(tree))
+    rc, _o, err = gitops.git(canon(), "worktree", "remove", "--force", str(tree))
+    return None if rc == 0 else f"left {tree}: {err.strip()[:200]}"
+
+
 def brief(owed, out_dir, venue):
     evidence = view.root() / owed["run_id"] / "evidence"
+    where = (f"- No deployed tier: your venue is a fresh local copy of the product at the merge commit, `{venue['name']}` "
+             f"at {venue.get('origin')}, seeded only by the product's own venue `up`. Film what that seed holds; a "
+             "chapter its data cannot show is named not shown, with why, never faked. The launcher takes it down; you do not."
+             if venue.get("local") else
+             "- The deployed tier serves the merge commit; film the deployed tier.\n"
+             f"- Your venue is `{venue['name']}` (tenant {venue.get('tenant_id')}), already provisioned and owned by this run.")
     facts = ["", "# This demo", "",
              f"- The run: {owed['run_id']}, merged as {owed.get('merge_sha')} through {owed.get('pr')}.",
              f"- What changed: the run's record `{evidence / 'record.md'}` (every item, its row and why, the "
-             f"builder's decisions) and the PR body beside it, and the merge commit's CHANGELOG section.",
-             "- The deployed tier serves the merge commit; film the deployed tier.",
-             f"- Your venue is `{venue['name']}` (tenant {venue.get('tenant_id')}), already provisioned and owned by this run.",
+             f"builder's decisions) and the PR body beside it, whose Changelog block says what a user now sees.",
+             where,
              f"- Write `plan.md`, the video and `chapters.md` under `{out_dir}`, and last a `summary.md` there: one "
-             "paragraph of what you showed and the chapters labelled red or not shown. No conductor spawned you: "
-             "the session that reads the closeout sends the owner the video and the chapters."]
+             "paragraph of what you showed and the chapters labelled red or not shown. Send nothing yourself: the "
+             "session that closed the run out is waiting on this film and shows the owner the video and the chapters."]
     return demo_text() + "\n" + "\n".join(facts) + "\n"
 
 
@@ -134,6 +165,8 @@ def launch_demo(run_id, probe=None, poll_s=DEPLOY_POLL_S, wait_min=DEPLOY_WAIT_M
         rec = dict(rec, run_id=run_id, ts=now_iso())
         (out_dir / "launch.json").write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
         return rec
+    if probe is None and provision is None and not adapter.offers("deploy"):
+        return _film_local(run_id, owed, out_dir, record, runtime)
     # the default probe reads the deploy and the default provisioner the accounts; an injected one asks neither
     for capability, injected in (("deploy", probe), ("accounts", provision)):
         if injected is None and not adapter.offers(capability):
@@ -162,9 +195,45 @@ def launch_demo(run_id, probe=None, poll_s=DEPLOY_POLL_S, wait_min=DEPLOY_WAIT_M
                    "usage_limit": res.get("usage_limit"), "out_dir": str(out_dir)})
 
 
+def _film_local(run_id, owed, out_dir, record, runtime):
+    """The demo of a product with no deployed tier: a local venue at the merge commit, one seat, the venue down."""
+    sha = owed.get("merge_sha") or ""
+    if not sha or not adapter.offers("ui"):
+        return record({"verdict": "no-demo", "why": "no merge commit to stand" if not sha else adapter.not_offered("ui")})
+    name, model = adapters.seat_runtime("demo", runtime)
+    ok, why = adapters.probe(name, "demo")
+    if not ok:
+        return record({"verdict": "no-demo", "why": why})
+    venue, tree, why = local_venue(run_id, sha)
+    if not venue:
+        left = local_down(None, tree)
+        return record({"verdict": "no-demo", "why": f"the local venue did not stand: {why}", "left": left})
+    venue_rec = {k: venue.get(k) for k in ("name", "origin", "served_sha")}
+    record({"verdict": "filming", "tier": "local", "venue": venue_rec})
+    (out_dir / "brief.md").write_text(brief(owed, out_dir, venue), encoding="utf-8")
+    env = {"HB_OUTPUT_PATH": str(out_dir / "report.json"), "HB_RUN_ID": run_id, "HB_ISSUE": str(owed.get("issue") or "")}
+    try:
+        res = adapters.launch(name, "demo", out_dir / "brief.md", canon(), out_dir, model=model,
+                              timeout_s=policy.SEAT_FUSE_MIN * 60, env=env, effort=adapters.seat_effort("demo"))
+    finally:
+        left = local_down(venue, tree)
+    return record({"verdict": "filmed" if res.get("exit_class") == "ok" else res.get("exit_class"), "tier": "local",
+                   "venue": venue_rec, "left": left, "runtime": name, "model": model, "seconds": res.get("seconds"),
+                   "stdout": res.get("stdout"), "usage_limit": res.get("usage_limit"), "out_dir": str(out_dir)})
+
+
+# the session's own Claude login: a seat that inherits these signs in as the session
+SESSION_ENV = ("CLAUDECODE", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_MESSAGING_SOCKET", "ANTHROPIC_BASE_URL",
+               "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID",
+               "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_PID")
+
+
+def child_env(environ):
+    return {k: v for k, v in environ.items() if k not in SESSION_ENV}
+
+
 def start_detached(run_id):
     """`hb demo-launch <run id>` as its own process, so a closeout never waits on a deploy."""
-    from hb.runner.detach import child_env
     log = view.root() / run_id / "evidence" / "demo-launch.out"
     log.parent.mkdir(parents=True, exist_ok=True)
     kw = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if os.name == "nt"

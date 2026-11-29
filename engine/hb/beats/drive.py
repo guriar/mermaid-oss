@@ -1,12 +1,10 @@
 """hb.run.drive - one blind seat drives the stand-in (Q2, Q9).
 
-The audit after the loop's last round, the hotfix's short drive and a standing pass's
-re-drive all sit one seat on the audit page (`roles/audit.md`, the `verify` role), in its own
-signed-in browser, over the items it is given. One seat, because the census of four shards
-cost thirty seat hours and found less than one discovery seat (Q10).
+The audit sits one seat on the audit page (`roles/audit.md`, the `verify` role), in its own
+signed-in browser, over the items it is given.
 
 Every model-held item is graded by hb.run.battery, never by the seat: the caller hands the
-battery's scores in (the audit runs them at k=3, Q4), or they are run here at the config's k.
+battery's scores in (the audit tries each golden case once, Q4), or they are run here.
 The battery's row stands for the item on every path, a failed or silent seat included.
 
 The seat's browser is the venue's `ui.driver` (hb.venue.adapter.ui_driver), filled with the

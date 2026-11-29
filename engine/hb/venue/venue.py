@@ -3,7 +3,7 @@ through the product's own commands (hb.venue.adapter), never by the engine's han
 
 A venue is keyed by its issue and attempt. `up` stands it (the product's `venue.up`), signs in
 when the venue has accounts (`venue.sign_in`), and records what came back: the origin, the
-served sha, the tenant, the session. `seats` signs in k browsers for k testers. `down` takes
+served sha, the tenant, the session. `down` takes
 it down one recorded step at a time so a crash resumes. `list` and `sweep` read the records.
 A stub venue (HB_VENUE_STUB=1) records what it would have run, so a lifecycle drill measures
 the lifecycle without a product.
@@ -114,11 +114,13 @@ def _refuse_without_issue(a):
         out({"error": "venue up needs --issue: the venue's identity derives from it.", "verdict": "usage"}, 3)
 
 
-def _existing_is_stale(rec, worktree):
-    """Why an existing record cannot be handed back: half-built, or recorded as serving another
-    commit. Empty when it is fit to reuse. The served sha is the receipt's, never probed."""
+def _existing_is_stale(rec, worktree, model):
+    """Why an existing record cannot be handed back: half-built, on another model than the one asked, or
+    recorded as serving another commit. Empty when it is fit to reuse. The served sha is the receipt's, never probed."""
     if rec.get("state") != "up":
         return f"record state is {rec.get('state')!r}, not up"
+    if rec.get("model") != model:
+        return f"it runs the {rec.get('model')} model, and the {model} one was asked"
     served = str(rec.get("served_sha") or "")
     if not served:
         return ""
@@ -131,7 +133,7 @@ def _existing_is_stale(rec, worktree):
 
 def _leg_venue(a, rec, worktree):
     """The venue itself, through the product's `venue.up`; its receipt is the leg's truth."""
-    cmd = _argv_or_stub("up", name=rec["name"], worktree=str(worktree), attempt=str(rec["attempt"]), options=a.options or "")
+    cmd = _argv_or_stub("up", tree=worktree, name=rec["name"], worktree=str(worktree), attempt=str(rec["attempt"]), options=a.options or "")
     if _stub():
         return _leg("venue", "stub", "HB_VENUE_STUB=1: recorded, not run", cmd=cmd,
                     receipt={"origin": "http://localhost:0", "served_sha": None, "facts": {}})
@@ -184,7 +186,7 @@ def cmd_venue_up(a):
     worktree = _worktree(a)
     existing = _find_live(a.issue, a.attempt)
     if existing:
-        why = _existing_is_stale(existing, worktree)
+        why = _existing_is_stale(existing, worktree, "mock" if a.stand_in else "real")
         if not why:
             out({"venue": existing["id"], "verdict": "existing", "reused": True,
                  "detail": "a venue for this issue and attempt is already standing and serves this worktree's "
@@ -203,7 +205,7 @@ def cmd_venue_up(a):
            "state": "building", "created": now_iso(),
            "host": os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "",
            "worktree": str(worktree), "dir": str(vdir), "name": _venue_name(a.issue, a.attempt),
-           "model": "real" if a.real_llm else "mock",
+           "model": "mock" if a.stand_in else "real",
            "model_note": "a receipt claiming model JUDGMENT is UNMEASURED unless model=real",
            "tz": "UTC", "slug": vid, "stub": _stub(), "capabilities": list(adapter.capabilities()) if adapter.declared() and not _stub() else [],
            "legs": []}
@@ -225,8 +227,8 @@ def cmd_venue_up(a):
     else:
         rec["legs"].append(_leg("session", "unmeasured", "the venue leg did not land"))
     if leg["status"] == "ok" and adapter.offers("model"):
-        ok, said = adapter.set_model(rec["name"], a.real_llm)
-        rec["legs"].append(_leg("model", "ok" if ok else "unmeasured", None if ok else str(said)[-200:], real=bool(a.real_llm)))
+        ok, said = adapter.set_model(rec["name"], not a.stand_in)
+        rec["legs"].append(_leg("model", "ok" if ok else "unmeasured", None if ok else str(said)[-200:], real=not a.stand_in))
     _record_write(rec)
     bad = [l["leg"] for l in rec["legs"] if l["status"] not in ("ok", "stub", "not-offered")]
     rec["state"] = "incomplete" if bad else "up"
@@ -239,40 +241,6 @@ def cmd_venue_up(a):
     if bad:
         payload["error"] = "the venue stands but these legs are UNMEASURED: " + ", ".join(bad) + ". A receipt from it says so on its face."
     out(payload, 2 if bad else 0)
-
-
-# ── seats: one signed-in browser per concurrent tester ────────────────────
-
-
-def cmd_venue_seats(a):
-    """K browser seats on a standing venue, one per tester that drives it at the same time,
-    each with its own profile and its own sign-in (a copied session shares one refresh token,
-    and the first seat to refresh logs the others out)."""
-    rec = _record_read(a.venue) if a.venue else None
-    if rec is None:
-        out({"error": f"no venue record for {a.venue}", "verdict": "unknown-venue"}, 2)
-    if rec.get("state") != "up":
-        out({"error": f"venue {a.venue} is {rec.get('state')!r}, not up; seats sign in to a standing venue", "verdict": "refused-not-up"}, 2)
-    count = max(1, int(a.count or 1))
-    vdir = _venue_dir(rec["id"])
-    seats, bad = [], []
-    for k in range(1, count + 1):
-        sdir = vdir / "browser" / f"seat-{k}"
-        (sdir / "profile").mkdir(parents=True, exist_ok=True)
-        seat = {"seat": k, "browser_profile": str(sdir / "profile"), "storage_state": str(sdir / "storage-state.json")}
-        session = _leg_session(rec, seat["storage_state"])
-        seat["legs"] = [session]
-        if session["status"] not in ("ok", "stub", "not-offered"):
-            bad.append(k)
-        seats.append(seat)
-    rec["seats"] = seats
-    _record_write(rec)
-    if bad:
-        out({"venue": rec["id"], "verdict": "incomplete", "seats": [s for s in seats if s["seat"] not in bad],
-             "error": "seats " + ", ".join(str(k) for k in bad) + " could not sign in: "
-                      + "; ".join(str(l.get("why")) for s in seats if s["seat"] in bad for l in s["legs"]
-                                  if l["status"] not in ("ok", "stub", "not-offered"))[:400]}, 2)
-    out({"venue": rec["id"], "verdict": "ok", "seats": seats}, 0)
 
 
 # ── down ──────────────────────────────────────────────────────────────────
@@ -390,22 +358,22 @@ def cmd_venue_sweep(a):
 
 
 def cmd_venue(a):
-    {"up": cmd_venue_up, "down": cmd_venue_down, "list": cmd_venue_list, "sweep": cmd_venue_sweep, "seats": cmd_venue_seats}[a.op](a)
+    {"up": cmd_venue_up, "down": cmd_venue_down, "list": cmd_venue_list, "sweep": cmd_venue_sweep}[a.op](a)
 
 
 def register(sub):
-    s = sub.add_parser("venue", help="the venue a run drives on: up|down|list|sweep|seats, through the product's venue commands")
-    s.add_argument("op", choices=["up", "down", "list", "sweep", "seats"])
+    s = sub.add_parser("venue", help="the venue a run drives on: up|down|list|sweep, through the product's venue commands")
+    s.add_argument("op", choices=["up", "down", "list", "sweep"])
     s.add_argument("--issue", help="up: the issue the venue is built for; its name is keyed by it")
     s.add_argument("--attempt", type=int, default=1, help="up: which attempt at this issue; issue+attempt is the venue's identity")
     s.add_argument("--owner", default="", help="up: who stood it, recorded on the venue")
     s.add_argument("--worktree", help="up: the tree whose code the venue serves (default: cwd's)")
-    s.add_argument("--real-llm", dest="real_llm", action="store_true",
-                   help="up: OPT IN to the product's real model (venue.set_model); without it no receipt may claim model judgment")
+    s.add_argument("--stand-in", dest="stand_in", action="store_true",
+                   help="up: the product's stand-in model instead of the real one, for a screen check that needs no model; "
+                        "no receipt from it may claim model judgment")
     s.add_argument("--options", default="", help="up: extra text the product's venue.up command takes in {options}")
     s.add_argument("--timeout-min", dest="timeout_min", type=int, default=20, help="up: bound on the venue leg")
-    s.add_argument("--venue", help="down/seats: the venue id")
-    s.add_argument("--count", type=int, default=1, help="seats: how many browser seats, each signed in on its own")
+    s.add_argument("--venue", help="down: the venue id")
     s.add_argument("--keep-db", dest="keep_db", action="store_true", help="down: stop the venue but keep its data ({keep} in venue.down)")
     s.add_argument("--older-than-hours", dest="older_than_hours", type=float, default=12.0, help="sweep: age at which a venue with no closed owner is an orphan")
     s.add_argument("--landed", nargs="*", default=[], help="worktrees whose branch landed: their venues are orphans")

@@ -7,13 +7,27 @@ pushes twice.
 
 import json
 import time
-from types import SimpleNamespace
 
 from hb.rig.common import branch_setting, _P, run
 
 
 def git(wt, *args, timeout=120):
     return run(["git", "-C", str(wt), *args], timeout=timeout)
+
+
+HERE_BRANCH_PREFIX = "here/"
+
+
+def run_id_for(slug):
+    """One run per worktree slug, so every verb journals into the same place and resumes its op keys."""
+    return f"here-{slug}"
+
+
+def here_slug(worktree):
+    """The slug a here/ worktree was opened under, from its branch; None when this is not one."""
+    rc, branch, _ = git(worktree, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = (branch or "").strip()
+    return branch[len(HERE_BRANCH_PREFIX):] if rc == 0 and branch.startswith(HERE_BRANCH_PREFIX) else None
 
 
 # the committer name every seat's commits carry, so a commit in a seat's window that a seat
@@ -37,7 +51,7 @@ def changed_paths(wt, base_sha, to="HEAD"):
     return [l.strip() for l in o.splitlines() if l.strip()] if rc == 0 else []
 
 
-def worktree(j, slug, root, c, shadow, branch_prefix="hotfix/", dir_prefix="run-", base_ref=None, prepare=None, key="worktree"):
+def worktree(j, slug, root, c, shadow, branch_prefix, dir_prefix, base_ref=None, prepare=None, key="worktree"):
     """The run's worktree, made once under `key`; `prepare(wt)` is the product's own preparation (hb.rig.provision)."""
     default = branch_setting(c, "landing")
     wt = root / _P("worktrees_dir") / f"{dir_prefix}{slug}"
@@ -70,8 +84,8 @@ def worktree(j, slug, root, c, shadow, branch_prefix="hotfix/", dir_prefix="run-
             if rc == 0 and cur.strip() == branch:
                 return {"worktree": str(wt), "branch": branch, "base_sha": base, "reused": True}
             return {"error": f"{wt} exists on branch {cur.strip()!r}, not {branch}; remove it by hand"}
-        # a wave starts every slice at once and each add writes .git/config: a loser of that
-        # lock stopped its slice before any seat, so a lock refusal waits and tries again
+        # runs opened at once each write .git/config on add: a loser of that lock stopped its
+        # run before any seat, so a lock refusal waits and tries again
         for attempt in range(6):
             rc_b, _, _ = git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
             if rc_b == 0:
@@ -90,7 +104,7 @@ def worktree(j, slug, root, c, shadow, branch_prefix="hotfix/", dir_prefix="run-
         prov = None
         try:
             from hb.rig.provision import _provision_tree
-            prov = _provision_tree(SimpleNamespace(issue=slug, wave="standalone"), c, root, wt, prepare=prepare)
+            prov = _provision_tree(wt, prepare=prepare)
             prov = json.loads(json.dumps(prov, default=str))
         except Exception as ex:  # provisioning is best effort; the gates measure the tree
             prov = {"error": f"{ex.__class__.__name__}: {ex}"}
@@ -98,11 +112,11 @@ def worktree(j, slug, root, c, shadow, branch_prefix="hotfix/", dir_prefix="run-
     return j.op(key, do, check=check)
 
 
-def start_from_studio(j, wt, studio, base_ref, default, base_sha):
-    """Move a fresh slice branch onto the sitting's frozen studio commit, then merge the
+def start_from_studio(j, wt, studio, base_ref, default, base_sha, key="studio-base"):
+    """Move a fresh run branch onto the sitting's frozen studio commit, then merge the
     branch it would have started from when that moved past the studio. The studio commit
     must be on origin's studio branch and share history with the default branch. Returns
-    {"base_sha": the new start} or {"error": ..., "conflict": [files]}."""
+    {"base_sha": the new start} or {"error": ..., "conflict": [files]}; journaled once under `key`."""
     sha, studio_branch = str(studio.get("commit")), str(studio.get("branch"))
 
     def do():
@@ -116,7 +130,7 @@ def start_from_studio(j, wt, studio, base_ref, default, base_sha):
         if in_history(wt, full):
             return {"base_sha": head_of(wt), "studio": full, "merged": False}
         if head_of(wt) != base_sha:
-            return {"error": f"the slice branch carries commits past {base_sha[:9]} that are not on the studio commit {sha}"}
+            return {"error": f"the run's branch carries commits past {base_sha[:9]} that are not on the studio commit {sha}"}
         git(wt, "reset", "-q", "--hard", full)
         merged = git(wt, "merge-base", "--is-ancestor", base_ref, "HEAD")[0] != 0
         if merged:
@@ -128,7 +142,7 @@ def start_from_studio(j, wt, studio, base_ref, default, base_sha):
                 return {"error": f"{base_ref} moved past the studio commit {sha[:9]} and does not merge into it",
                         "conflict": [f for f in files.splitlines() if f.strip()]}
         return {"base_sha": head_of(wt), "studio": full, "merged": merged}
-    return j.op("studio-base", do)
+    return j.op(key, do)
 
 
 def push(j, wt, branch, shadow, key):
@@ -137,26 +151,9 @@ def push(j, wt, branch, shadow, key):
     old push as done."""
     if shadow:
         return {"skipped": "shadow"}
-    return j.op(f"{key}@{head_of(wt)[:9]}",
+    # a push git refused is a failed effect: the next landing at this tip sends it again
+    return j.op(j.fresh_key(f"{key}@{head_of(wt)[:9]}", lambda r: isinstance(r, dict) and r.get("rc") == 0),
                 lambda: dict(zip(("rc", "out", "err"), git(wt, "push", "-u", "origin", branch, timeout=600))))
-
-
-def sync_to_origin(wt, branch):
-    """Bring a reused tree up to the branch origin holds: a repair re-enters the branch as it
-    was pushed (a dev merge by hand after a sibling landed), not as the last run left the
-    tree. Fast-forward only; a tree that diverged from origin is an error named, never a merge."""
-    git(wt, "fetch", "origin", branch, timeout=300)
-    rc, remote, _ = git(wt, "rev-parse", "--verify", "--quiet", f"origin/{branch}")
-    if rc != 0:
-        return {"moved": False, "why": "origin has no such branch"}
-    before = head_of(wt)
-    remote = remote.strip()
-    if remote == before or git(wt, "merge-base", "--is-ancestor", remote, "HEAD")[0] == 0:
-        return {"moved": False, "tip": before}
-    rc, _, e = git(wt, "merge", "--ff-only", remote, timeout=300)
-    if rc != 0:
-        return {"moved": False, "error": f"the tree at {before[:9]} and origin/{branch} at {remote[:9]} diverged: {e.strip()[:200]}"}
-    return {"moved": True, "from": before, "tip": head_of(wt)}
 
 
 def head_of(cwd):

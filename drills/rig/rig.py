@@ -1,12 +1,10 @@
 #!/usr/bin/env python
 """Drill for the rig: `rig drill` quotes every drill's TRUE_EXIT line and refuses on a red or an
-unmeasured one; a run started from a plugin cache pins itself into the versions home and keeps
-that engine when the cache changes under it; a run resumed on another pin refuses, and
---migrate-harness journals the move and owes every receipt. Run:
+unmeasured one, and the structure check reads the arrow. Run:
 
     python drills/rig/rig.py
 
-Throwaway git repo, plugin copy and versions home per run; never touches real state, never calls gh.
+Throwaway git repo and versions home per run; never touches real state, never calls gh.
 """
 import sys
 from pathlib import Path
@@ -24,7 +22,7 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 
-from fixture.common import PASS, FAIL, check, make_repo, run_hotfix, journal, last_json  # noqa: E402,F401
+from fixture.common import PASS, FAIL, check, make_repo, last_json  # noqa: E402,F401
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -73,7 +71,7 @@ def main():
     check("the last line wins", rig.read_true_exit("TRUE_EXIT=0\nTRUE_EXIT=1\n")[0] == "red")
     alone = [d for d in rig.discover_drills(ROOT) if rig._alone(ROOT, d)]
     check("the drills that time the host declare ALONE and are found by glob",
-          "drills/venue/admission.py" in alone and "drills/rig/rig.py" in rig.discover_drills(ROOT), str(alone))
+          "drills/record/docket_sweep_and_gate_clock.py" in alone and "drills/rig/rig.py" in rig.discover_drills(ROOT), str(alone))
 
     print("drill R5 - the structure check reads `from hb import <foundation>` as an import of it")
     from hb.rig import structure
@@ -86,51 +84,6 @@ def main():
           any("rig -> beats" in p for p in problems), str(problems))
     (fake / "rig" / "helper.py").write_text("from hb import rig\n", encoding="utf-8")
     check("the same form inside the arrow passes", structure.check(fake) == [], str(structure.check(fake)))
-
-    print("drill R3 - a run from a plugin cache pins itself and keeps its engine when the cache changes")
-    plugin = tmp / "plugin"
-    for part in ("engine", "roles", "hooks", "templates", "commands"):
-        shutil.copytree(ROOT / part, plugin / part, ignore=shutil.ignore_patterns("__pycache__"))
-    script = {"build": {"mode": "ok", "touch": ["src/x.py"]}}
-    rc, js, raw = run_hotfix(repo, script, hb=str(plugin / "engine" / "hb.py"), env_extra=env)
-    rid = js.get("run_id", "")
-    opened = next((e for e in journal(repo, rid) if e.get("kind") == "phase" and e.get("phase") == "opened"), {})
-    sha = opened.get("harness")
-    check("the run journals a frozen version, not `working`", rc == 0 and sha and sha != "working" and len(sha) == 12,
-          str(opened)[:200] + raw[-300:])
-    frozen = home / "versions" / str(sha) / "engine" / "hb.py"
-    check("the frozen copy is laid out once under the versions home", frozen.is_file()
-          and (frozen.parent.parent / ".complete").exists() and (frozen.parent.parent / "roles" / "builder.md").is_file(), str(frozen))
-    (plugin / "roles" / "builder.md").write_text("# changed under the run\n", encoding="utf-8")
-    rc2, js2, raw2 = run_hotfix(repo, script, hb=str(plugin / "engine" / "hb.py"), extra=("--resume", rid), env_extra=env)
-    opened2 = [e for e in journal(repo, rid) if e.get("kind") == "phase" and e.get("phase") == "opened"]
-    moved = [e for e in journal(repo, rid) if e.get("kind") == "harness-migrated"]
-    check("a resume after the cache changed re-enters on the version the run opened on",
-          rc2 == 0 and js2.get("verdict") != "harness-moved" and not moved
-          and all(e.get("harness") == sha for e in opened2), str(js2)[:300] + raw2[-300:])
-
-    print("drill R4 - a run resumed on another pin refuses; --migrate-harness journals the move")
-    pin = lambda s: str(home / "versions" / s / "engine" / "hb.py")
-    repo2 = make_repo(tmp / "pinned")
-    rc, js, raw = run_hotfix(repo2, script, env_extra={**env, "HB_PINNED_ENTRY": pin("aaaaaaaaaaaa")})
-    rid = js.get("run_id", "")
-    opened = next((e for e in journal(repo2, rid) if e.get("kind") == "phase" and e.get("phase") == "opened"), {})
-    check("a run journals the harness version it opened on", opened.get("harness") == "aaaaaaaaaaaa", str(opened)[:200] + raw[-200:])
-    rc, js2, raw = run_hotfix(repo2, script, extra=("--resume", rid), env_extra={**env, "HB_PINNED_ENTRY": pin("bbbbbbbbbbbb")})
-    check("a resume on another pin refuses, naming both versions",
-          rc == 2 and js2.get("verdict") == "harness-moved" and js2.get("opened_on") == "aaaaaaaaaaaa"
-          and js2.get("now_on") == "bbbbbbbbbbbb", str(js2)[:300] + raw[-200:])
-    rc, js3, raw = run_hotfix(repo2, script, extra=("--resume", rid, "--migrate-harness"),
-                              env_extra={**env, "HB_PINNED_ENTRY": pin("bbbbbbbbbbbb")})
-    moved = [e for e in journal(repo2, rid) if e.get("kind") == "harness-migrated"]
-    check("--migrate-harness journals the move and the run goes on",
-          moved and moved[0].get("opened_on") == "aaaaaaaaaaaa" and moved[0].get("now_on") == "bbbbbbbbbbbb"
-          and js3.get("verdict") in ("mergeable", "run-complete"), str((moved, js3.get("verdict")))[:300] + raw[-200:])
-    from hb.record import reducer
-    st = reducer.replay([{"kind": "loop-open", "branch": "b", "receipts": [{"item": "T-01", "state": "WORKS", "identity": {"harness": "a"}}]},
-                         {"kind": "harness-migrated", "opened_on": "a", "now_on": "b"}], "b")
-    check("the reducer owes every receipt taken before the move",
-          st.receipts[0].get("state") == "UNMEASURED" and "moved" in str(st.receipts[0].get("observed")), str(st.receipts))
 
     print(f"\n{'=' * 52}\n  {len(PASS)} passed · {len(FAIL)} failed"
           + (f"  -> {FAIL}" if FAIL else "  SUITE GREEN") + f"\n{'=' * 52}")

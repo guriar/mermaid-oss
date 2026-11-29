@@ -1,33 +1,35 @@
-"""hb.run.rules - the contract as rules with states.
+"""hb.contract.rules - the contract as rules with states.
 
-A sitting's contract is a data file, `docs/manifests/<wave>.json`, written by an agent and
+A sitting's contract is a data file, `docs/manifests/<slug>.json`, written by an agent and
 checked here, never edited by hand:
 
-    {"schema": "contract/v2", "wave": "<slug>",
-     "rulings": ["..."],
+    {"schema": "contract/v2",
+     "rulings": ["..."],                                          # the owner's rulings, his words and where each came from
+     "paid_calls": 40,                                            # optional: the paid real-model calls the golden battery may run
      "studio": {"branch": "studio/<slug>", "commit": "<sha>"},   # optional: the frozen screens
      "doors_required": true,                                      # optional: set by the sitting
      "states": [{"id": "one-open-draft", "says": "one draft is open", "steps": ["..."]}],
-     "crops":  [{"id": "role-drawer", "path": "design/<slug>/crops/role-drawer.png", "sha256": "..."}],
-     "slices": [{"key": "one-answer", "landing": 1, "gets": "what a manager gets, one sentence",
-                 "whole_because": "optional: why the slice is one territory, read by the owner on the card"}],
-     "rules":  [{"id": "R-CB-7", "rev": 1, "slice": "one-answer", "says": "one sentence the owner signs",
+     "crops":  [{"id": "role-drawer", "path": "docs/manifests/<slug>/crops/role-drawer.png", "sha256": "..."}],
+     "rules":  [{"id": "R-CB-7", "rev": 1, "says": "one sentence the owner signs", "wall": false,
                  "proof": "eyes|model|test", "states": ["all"], "crop": null, "doors": ["sales"],
-                 "cases": [{"id": "CB-08", "when": "...", "then": "...", "boundary": "screen|wire|both",
-                            "after_compose": false}]}]}
+                 "cases": [{"id": "CB-08", "when": "...", "then": "...", "by": "owner|builder"}]}]}
 
 The owner signs rules: one sentence each, the states it must hold in, and how it is
-proven. The cases under a rule are what a tester or a test checks, state by state. A crop
-is a picture of one part of the demo, cited only where the look of that part is the
-decision; the demo itself is never a builder's input (the product as it stands is where a
-build starts). `studio` names the frozen studio commit a slice branch starts from; `doors`
+proven. A `wall` is a rule about what must never happen, held by a check in code, so its proof
+is `test`. The cases under a rule are what a tester or a test checks, state by state. A case `by:
+owner` is a must-pass example the owner picked and signed; `by: builder` is the factory's own
+coverage, added and changed through `hb amend`; a case with no `by` was signed before the field
+and reads as signed. A rule may sign with no case, and the landing refuses it still without one
+(hb.beats.here). `signed(doc)` is the part only a sitting changes. A crop
+is a picture of one part of a screen, cited only where the look of that part is the
+decision. Its `path` is a file in the product's repository, beside the contract, so the
+contract and its pictures travel as one bundle into the run's worktree and its PR; a whole
+mock is never a builder's input (the product as it stands is where a build starts). `studio` names the frozen studio commit a factory run starts from; `doors`
 are the venue states (hb.contract.doors, read from the product's states catalog) a tester wears
-for the rule, required of every eyes and model rule once `doors_required` is set. A file that fails `check` is a problem a run stops
-on before any seat.
-
-A case names the `boundary` its check asserts at (hb.run.checks) and may carry `after_compose:
-true` when it needs a sibling slice's work (A18). A file where no case names a boundary was
-written before checks existed: it reads as `contract/v1 cases, no checks`, reported, never refused.
+for the rule, required of every eyes and model rule once `doors_required` is set. A file that fails
+`check` is a problem a run stops on before any seat. The whole file is the run's unit, so a key
+this module does not name (an older file's `wave`, `slices`, a rule's `slice`, a case's `boundary`) is read past,
+never refused. A case names `kind: "measure"` when its proof is a number written down rather than its rule's proof.
 """
 import hashlib
 import json
@@ -37,8 +39,10 @@ from pathlib import Path
 SCHEMA = "contract/v2"
 PROOFS = ("eyes", "model", "test")
 EVERY_STATE = "all"
-BOUNDARIES = ("screen", "wire", "both")
-CASES_WITHOUT_CHECKS = "contract/v1 cases, no checks"
+# a case measured by a number written down, not a pass or fail; absent, a case is proven as its rule is
+CASE_KINDS = ("measure",)
+# who wrote a case: the owner's signed example, or the builder's coverage; absent, signed before the field
+AUTHORS = ("owner", "builder")
 STUDIO_BRANCH = re.compile(r"studio/[\w.-]+")
 STUDIO_COMMIT = re.compile(r"[0-9a-f]{7,40}")
 
@@ -68,22 +72,11 @@ def check(doc, root=None):
     problems = []
     states = {s.get("id"): s for s in doc.get("states") or [] if isinstance(s, dict)}
     crops = {c.get("id"): c for c in doc.get("crops") or [] if isinstance(c, dict)}
-    slices = {s.get("key"): s for s in doc.get("slices") or [] if isinstance(s, dict)}
-    if not str(doc.get("wave") or "").strip():
-        problems.append("no `wave`")
     problems += studio_problems(doc.get("studio"))
-    for key, s in slices.items():
-        if not str(s.get("gets") or "").strip():
-            problems.append(f"slice {key}: no `gets`, the one sentence saying what a manager gets")
-    for cid, c in crops.items():
-        if root is not None:
-            f = Path(root) / str(c.get("path") or "")
-            if not f.is_file():
-                problems.append(f"crop {cid}: {c.get('path')} is not in the tree")
-            elif c.get("sha256") and hashlib.sha256(f.read_bytes()).hexdigest() != c["sha256"]:
-                problems.append(f"crop {cid}: {c.get('path')} changed since it was pinned")
-    seen_rules, seen_cases, per_slice = set(), {}, {}
-    bounded = cases_era(doc) != CASES_WITHOUT_CHECKS
+    budget = doc.get("paid_calls")
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 0):
+        problems.append(f"`paid_calls` is {budget!r}; it is the whole number of paid real-model calls the golden battery may run")
+    seen_rules, seen_cases = set(), {}
     for n, r in enumerate(doc.get("rules") or []):
         if not isinstance(r, dict) or not str(r.get("id") or "").strip():
             problems.append(f"rules[{n}]: no id")
@@ -97,9 +90,6 @@ def check(doc, root=None):
         says = str(r.get("says") or "").strip()
         if not says:
             problems.append(f"{rid}: no `says`")
-        if r.get("slice") not in slices:
-            problems.append(f"{rid}: slice {r.get('slice')!r} is not in `slices`")
-        per_slice[r.get("slice")] = per_slice.get(r.get("slice"), 0) + 1
         if r.get("proof") not in PROOFS:
             problems.append(f"{rid}: `proof` is {r.get('proof')!r}, not one of {PROOFS}; a rule nobody can prove is not filed")
         named = r.get("states") or []
@@ -108,12 +98,23 @@ def check(doc, root=None):
         for s in named:
             if s != EVERY_STATE and s not in states:
                 problems.append(f"{rid}: state {s!r} is not in `states`")
-        if r.get("proof") == "model" and not (r.get("say") and re.fullmatch(r"\d+/\d+", str(r.get("pass_rate") or ""))):
-            problems.append(f"{rid}: proof model needs `say` (the manager's words) and `pass_rate` \"N/M\"")
+        if r.get("proof") == "model":
+            cited = [r.get("golden") or [], r.get("golden_owed") or []]
+            ids = cited[0] + cited[1] if all(isinstance(g, list) for g in cited) else []
+            if not (ids and all(isinstance(g, str) and g.strip() for g in ids)
+                    and re.fullmatch(r"\d+/\d+", str(r.get("pass_rate") or ""))):
+                problems.append(f"{rid}: proof model needs `golden` (the ids of the golden cases it is proven by) "
+                                "or `golden_owed` (the ids of the cases the run writes), and `pass_rate` \"N/M\"")
+            if r.get("say"):
+                problems.append(f"{rid}: proof model carries `say`; the manager's words live once, in the golden "
+                                "file, and the rule cites them by id under `golden`")
         if r.get("crop") and r["crop"] not in crops:
             problems.append(f"{rid}: crop {r['crop']!r} is not in `crops`")
-        if not r.get("cases"):
-            problems.append(f"{rid}: no cases; a rule with nothing to check proves nothing, write at least one when and then")
+        # isinstance, never `in (True, False)`: 0 and 1 equal False and True and are not a ruling's yes or no
+        if "wall" in r and not isinstance(r["wall"], bool):
+            problems.append(f"{rid}: `wall` is {r['wall']!r}; it is true or false")
+        elif r.get("wall") is True and r.get("proof") != "test":
+            problems.append(f"{rid}: a wall is held by a check in code, so its proof is test, not {r.get('proof')!r}")
         for c in r.get("cases") or []:
             cid = (c or {}).get("id")
             if not cid or not str(c.get("when") or "").strip() or not str(c.get("then") or "").strip():
@@ -122,34 +123,48 @@ def check(doc, root=None):
                 problems.append(f"{cid}: a case of both {seen_cases[cid]} and {rid}; a case sits under one rule")
             else:
                 seen_cases[cid] = rid
-            if bounded:
-                problems += case_boundary_problems(rid, c or {})
-    for key in slices:
-        if key not in per_slice:
-            problems.append(f"slice {key}: no rule names it")
+            if "by" in (c or {}) and c["by"] not in AUTHORS:
+                problems.append(f"{rid} case {cid}: `by` is {c['by']!r}; a case is by owner (a signed example) or "
+                                "by builder (the factory's coverage)")
+            if "kind" in (c or {}) and c["kind"] not in CASE_KINDS:
+                problems.append(f"{rid} case {cid}: `kind` is {c['kind']!r}; a case's kind is absent (its rule's proof) "
+                                f"or one of {', '.join(CASE_KINDS)}")
     from hb.contract import doors
     return problems + doors.check(doc, root)
 
 
-def cases_era(doc):
-    """`contract/v2` when any case names a boundary, else the older cases a check cannot run."""
-    for r in doc.get("rules") or []:
-        for c in (r.get("cases") or []) if isinstance(r, dict) else []:
-            if isinstance(c, dict) and c.get("boundary") is not None:
-                return SCHEMA
-    return CASES_WITHOUT_CHECKS
+def crop_problems(doc, root):
+    """Each picture the contract cites that cannot be read at `root` (a checkout, or a run's worktree), and why.
+    A sitting fixes these before it signs. A run opens without a picture and its audit reads the case
+    UNMEASURED, because a picture nobody can open proves nothing about a look."""
+    problems = []
+    for c in doc.get("crops") or []:
+        if not isinstance(c, dict):
+            continue
+        f = Path(root) / str(c.get("path") or "")
+        if not f.is_file():
+            problems.append(f"crop {c.get('id')}: {c.get('path')} is not in the repository; a contract's pictures sit beside it")
+        elif c.get("sha256") and hashlib.sha256(f.read_bytes()).hexdigest() != c["sha256"]:
+            problems.append(f"crop {c.get('id')}: {c.get('path')} changed since it was pinned")
+    return problems
 
 
-def case_boundary_problems(rid, case):
-    """Why one case cannot carry a check: every case names where its check asserts (A18)."""
-    cid = case.get("id")
-    out = []
-    if case.get("boundary") not in BOUNDARIES:
-        out.append(f"{rid} case {cid}: `boundary` is {case.get('boundary')!r}; every case names where its check "
-                   f"asserts, one of {', '.join(BOUNDARIES)}")
-    if "after_compose" in case and not isinstance(case["after_compose"], bool):
-        out.append(f"{rid} case {cid}: `after_compose` is true or false")
-    return out
+def without_picture(doc):
+    """The ids of the rules proven by eyes that cite no picture: a tester judges each by its words alone."""
+    return [r.get("id") for r in doc.get("rules") or [] if isinstance(r, dict) and r.get("proof") == "eyes" and not r.get("crop")]
+
+
+def signed(doc):
+    """The part of the file only a sitting changes: the rulings, the paid-call budget, and each rule's words,
+    wall, crop, states, proof, bar (`pass_rate`) and every case not by the builder. A factory's amendment that moves it is refused
+    (hb.beats.here), save a proof moved to `test` and a state added to a rule; the doors and the golden ids a rule
+    cites stay the builder's."""
+    return {"rulings": doc.get("rulings") or [], "paid_calls": doc.get("paid_calls"),
+            "rules": {r.get("id"): {"says": r.get("says"), "wall": r.get("wall"), "crop": r.get("crop"),
+                                    "states": r.get("states") or [], "proof": r.get("proof"),
+                                    "pass_rate": r.get("pass_rate"),
+                                    "cases": [c for c in r.get("cases") or [] if (c or {}).get("by") != "builder"]}
+                      for r in doc.get("rules") or [] if isinstance(r, dict)}}
 
 
 def studio_problems(studio):
@@ -166,25 +181,21 @@ def studio_problems(studio):
     return out
 
 
-def as_items(doc, slice_key=None, listed=None):
-    """The rules of one slice (or the ids `listed`) in the shape a run's contract carries:
-    one item per rule, its cases and states beside it."""
+def as_items(doc):
+    """Every rule in the shape a run's contract carries: one item per rule, its cases and states beside it."""
     states = {s.get("id"): s for s in doc.get("states") or [] if isinstance(s, dict)}
     crops = {c.get("id"): c for c in doc.get("crops") or [] if isinstance(c, dict)}
     rows = []
     for r in doc.get("rules") or []:
-        if listed and r.get("id") not in listed:
-            continue
-        if not listed and slice_key and r.get("slice") != slice_key:
-            continue
         named = list(r.get("states") or [])
         where = "every venue state" if EVERY_STATE in named else \
             "the venue is in: " + "; ".join(str(states.get(s, {}).get("says") or s) for s in named)
-        rows.append({"id": r["id"], "rev": r.get("rev") or 1, "slice": r.get("slice"), "when": where, "then": r.get("says"),
+        rows.append({"id": r["id"], "rev": r.get("rev") or 1, "when": where, "then": r.get("says"),
                      "kind": "chat-verb" if r.get("proof") == "model" else "behavior", "proof": r.get("proof"),
                      "held_by": "model" if r.get("proof") == "model" else "server",
                      "pass_rate": r.get("pass_rate"), "battery": r.get("battery"), "k": r.get("k"),
-                     "say": r.get("say"), "files": r.get("files") or [],
+                     "golden": r.get("golden") or [], "golden_owed": r.get("golden_owed") or [],
+                     "files": r.get("files") or [], "wall": bool(r.get("wall")),
                      # every rule of one state rides one tester, who builds that state once
                      "fixture_recipe_id": "+".join(sorted(named)) or None,
                      "states": named, "cases": r.get("cases") or [], "doors": r.get("doors") or [],
@@ -199,41 +210,52 @@ def states_for(doc, items):
 
 
 def card(doc):
-    """The filing card: what the owner reads and signs, slice by slice."""
-    lines = [f"# {doc.get('wave')}: the filing card", ""]
+    """The filing card: what the owner reads and signs, the rules grouped by how each is proven."""
     rules = doc.get("rules") or []
-    for s in sorted(doc.get("slices") or [], key=lambda x: (x.get("landing") or 0, str(x.get("key")))):
-        mine = [r for r in rules if r.get("slice") == s.get("key")]
-        by = {p: sum(1 for r in mine if r.get("proof") == p) for p in PROOFS}
-        lines += [f"## {s.get('key')}" + (f" (landing {s['landing']})" if s.get("landing") else ""), "",
-                  str(s.get("gets") or ""), "",
-                  f"{len(mine)} rules: {by['eyes']} by eyes, {by['model']} on the model, {by['test']} by a test."
-                  + (f" Kept whole because {s['whole_because']}" if s.get("whole_because") else ""), "",
-                  "| Rule | Says | States | Proof | Cases |", "| --- | --- | --- | --- | --- |"]
-        lines += [f"| {r['id']} | {r.get('says')} | {', '.join(r.get('states') or [])} | {r.get('proof')} | {len(r.get('cases') or [])} |"
+    counts = ", ".join(f"{sum(1 for r in rules if r.get('proof') == p)} by {p}" for p in PROOFS)
+    walls = sum(1 for r in rules if r.get("wall"))
+    budget = doc.get("paid_calls")
+    lines = [f"# {Path(doc['_path']).stem}: the filing card", "", f"{len(rules)} rules: {counts}; walls: {walls}.",
+             f"The golden battery may run {budget} paid real-model calls." if budget is not None else
+             "No golden-case budget: the golden battery runs the cases the run adds or changes, within its dollar ceiling.", ""]
+    bare = without_picture(doc)
+    if bare:
+        lines += [f"{len(bare)} rules proven by eyes cite no picture, so a tester judges each by its words alone. "
+                  f"A yes to this card accepts that for: {', '.join(bare)}.", ""]
+    for proof in PROOFS:
+        mine = [r for r in rules if r.get("proof") == proof]
+        if not mine:
+            continue
+        lines += [f"## Proven by {proof}", "", "| Rule | Says | States | The owner's examples | Builder's cases |",
+                  "| --- | --- | --- | --- | --- |"]
+        lines += [f"| {r['id']}{' (wall)' if r.get('wall') else ''} | {r.get('says')} | {', '.join(r.get('states') or [])} | "
+                  f"{', '.join(c.get('id') for c in r.get('cases') or [] if c.get('by') != 'builder') or 'none'} | "
+                  f"{sum(1 for c in r.get('cases') or [] if c.get('by') == 'builder')} |"
                   for r in mine]
         lines.append("")
     return "\n".join(lines)
 
 
 def cmd_contract(a):
-    """hb contract check|card --wave <slug>: is the file signable, and what the owner signs."""
+    """hb contract check|card <slug>: is the file signable, and what the owner signs."""
     from hb.rig.common import doc_root, out
     root = doc_root()
-    doc, why = read(a.wave, root)
+    doc, why = read(a.slug, root)
     if doc is None:
-        out({"verdict": "unreadable" if why else "absent", "why": why or f"no {path_for(a.wave, root)}"}, 2)
-    problems = check(doc, root)
+        out({"verdict": "unreadable" if why else "absent", "why": why or f"no {path_for(a.slug, root)}"}, 2)
+    problems = check(doc, root) + crop_problems(doc, root)
     if a.op == "card":
         print(card(doc))
     rules = doc.get("rules") or []
     out({"verdict": "signable" if not problems else "problems", "problems": problems, "rules": len(rules),
-         "slices": len(doc.get("slices") or []), "cases": sum(len(r.get("cases") or []) for r in rules),
-         "cases_era": cases_era(doc),
+         "cases": sum(len(r.get("cases") or []) for r in rules),
+         "by_builder": sum(1 for r in rules for c in r.get("cases") or [] if c.get("by") == "builder"),
+         "walls": sum(1 for r in rules if r.get("wall")), "paid_calls": doc.get("paid_calls"),
+         "eyes_without_picture": without_picture(doc),
          "proofs": {p: sum(1 for r in rules if r.get("proof") == p) for p in PROOFS}}, 0 if not problems else 1)
 
 
 def register(sub):
     s = sub.add_parser("contract", help="a rules-with-states contract: check it is signable, or print its filing card")
     s.add_argument("op", choices=("check", "card"))
-    s.add_argument("--wave", required=True)
+    s.add_argument("slug", help="the contract's name: docs/manifests/<slug>.json")

@@ -17,45 +17,18 @@ it is a journaled migration, which owes every receipt taken before it.
 """
 import json
 import os
-import re
 import threading
-import time
 
 from hb.rig import versions
 from hb.rig.common import atomic_write, now_iso, state_dir
 
-from hb.runner import liveness
-
 
 _APPEND_LOCK = threading.Lock()
 
-# The one list of a run's phases; view, watch, watcher, live and the page read these and keep
-# none of their own. FINAL ends a run's line; a STANDING run opened its PR and waits for the
-# chat or the merge; DONE is a row the page never reads again.
 # the finish words a landed run ends on (firstscreen.finish_state decides which)
 MERGEABLE, RUN_COMPLETE = "mergeable", "run-complete"
-FINISHED = (MERGEABLE, RUN_COMPLETE)
-STOPPED, PAUSED_LIMIT = "stopped", "paused-limit"
-# a run that waits on someone: a stop, a hold, the plan's reset, or a process gone
-HALTED = (STOPPED, "paused", PAUSED_LIMIT, "ended")
-FINAL = FINISHED + ("built", STOPPED, "paused", PAUSED_LIMIT, "merged")
-STANDING = "standing"
-# a run that landed: finished, standing at its PR, or merged
-LANDED = FINISHED + (STANDING, "merged")
-DONE = FINAL + ("ended", "closed")
-# the page's tone and word for each state a run's row can be in
-STATE_LABELS = {"closed": ["t-quiet", "closed"], "running": ["t-run", "running"], "stopped": ["t-warn", "stopped"],
-                "paused": ["t-quiet", "held"], "paused-limit": ["t-quiet", "paused: usage limit"],
-                "ended": ["t-quiet", "ended"], "standing": ["t-run", "standing"], "merged": ["t-good", "merged"],
-                "mergeable": ["t-good", "mergeable"], "run-complete": ["t-warn", "run complete, not mergeable"],
-                "built": ["t-quiet", "built"]}
-# the activity feed's words for a phase the run moved into
-PHASE_WORDS = {"worktree": "Workspace ready", "build": "Build finished", "check": "Closing check started",
-               "queue": "Reading the wave's queue", "slices": "Every slice has ended", "compose": "Slices combined on the wave branch",
-               "repair": "Repair started", "mergeable": "Finished: mergeable", "run-complete": "Finished: the record is red, not mergeable",
-               "built": "Built; the wave measures it", "paused": "Held", "paused-limit": "Paused: usage limit",
-               "before": "Before pictures taken", "standing": "Standing: PR open, waiting for the chat or the merge",
-               "merged": "The PR merged; the run ended"}
+STOPPED = "stopped"
+# a phase that ends a run's line
 # the log version: a reducer folds only events it knows the shape of
 VERSION = 2
 # the fault hook: HB_DIE_AT=<kind>[:<fact>=<value>...] kills the process at the boundary of the
@@ -76,28 +49,22 @@ def dies_at(event_kind, facts):
     return kind == event_kind and all(str(facts.get(k)) == v for k, v in (p.split("=", 1) for p in pairs))
 
 
-class HarnessMoved(RuntimeError):
-    """A resume on a pin other than the one the run opened on."""
-
-    def __init__(self, run_id, opened_on, now_on):
-        super().__init__(f"run {run_id} opened on harness {opened_on} and this process runs {now_on}; "
-                         f"resume on the same pin, or pass --migrate-harness to journal the move and owe every receipt")
-        self.run_id, self.opened_on, self.now_on = run_id, opened_on, now_on
-
-
 def runs_dir(c=None):
     d = state_dir(c) / "runs"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def slugify(text, limit=40):
-    s = re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")
-    return (s or "run")[:limit]
-
-
-def new_run_id(kind, ref):
-    return f"{time.strftime('%Y%m%d-%H%M%S')}-{kind}-{slugify(ref, 24)}"
+def fold(events):
+    """The phase view, folded from the phase and record events: the last phase name and every fact the
+    events carried, later ones winning. The page reads a run's facts through this too."""
+    cur = {}
+    for ev in events:
+        if ev.get("kind") == "phase":
+            cur.update({k: v for k, v in ev.items() if k not in ("kind", "v", "run_id")})
+        elif ev.get("kind") == "record":
+            cur.update({k: v for k, v in ev.items() if k not in ("kind", "v", "run_id", "ts")})
+    return cur
 
 
 class Journal:
@@ -137,26 +104,11 @@ class Journal:
 
     # ── phase ─────────────────────────────────────────────────────────
 
-    def open_run(self, beat, migrate=False, **facts):
-        """The `opened` phase, bound to the harness version this process runs. A run that
-        opened on another pin refuses (HarnessMoved) unless `migrate`, which journals the
-        move; the reducer owes every receipt taken before it."""
-        # the page asks this process whether the run is alive, never the journal's clock
-        liveness.record(self.dir)
-        now_on = versions.harness_version()
-        was = self.fact("harness")
-        if was and was != now_on:
-            if not migrate:
-                raise HarnessMoved(self.run_id, was, now_on)
-            self.append("harness-migrated", opened_on=was, now_on=now_on)
-        return self.phase("opened", beat=beat, harness=now_on, **facts)
+    def open_run(self, beat, **facts):
+        """The `opened` phase, with the engine this process runs."""
+        return self.phase("opened", beat=beat, harness=versions.harness_version(), **facts)
 
     def phase(self, name, **facts):
-        # a pause is honored at every phase the run moves into, not only before a seat
-        from hb.record import control
-        if name not in FINAL and name != STANDING and control.pause_requested(self.dir):
-            self.append("control", verb="pause", before=name)
-            raise control.Paused(self)
         self.append("phase", phase=name, **facts)
         return self._write_view()
 
@@ -166,14 +118,8 @@ class Journal:
         return self._write_view()
 
     def read_phase(self):
-        """The phase view, folded from the phase and record events: the last phase name and
-        every fact the events carried, later ones winning."""
-        cur = {}
-        for ev in self.events():
-            if ev.get("kind") == "phase":
-                cur.update({k: v for k, v in ev.items() if k not in ("kind", "v", "run_id")})
-            elif ev.get("kind") == "record":
-                cur.update({k: v for k, v in ev.items() if k not in ("kind", "v", "run_id", "ts")})
+        """The phase view (fold) with the run's id."""
+        cur = fold(self.events())
         if cur:
             cur["run_id"] = self.run_id
         return cur

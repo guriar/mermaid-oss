@@ -20,15 +20,14 @@ Drills:
                   BROKEN; a crashed or silent tester never erases the battery's row
   battery_record  the previous score is read only from a record of the same set, k and
                   cases on this branch's lineage; the record prints pass^k against it
-  success_block   a `## Success` block parses like GOAL, with its due date from the merge
 """
 import json
 import sys
 import tempfile
 import threading
 import os
+import subprocess
 # the drive drills measure seats side by side, so starts are not spaced here
-os.environ["HB_SETTLE_S"] = "0"
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,12 +38,6 @@ sys.path.insert(0, str(ENGINE))
 sys.path.insert(0, str(ROOT / "drills"))
 sys.path.insert(0, str(ROOT / "drills"))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-# the drills measure the engine, never this host's memory: admission reads these, not the host
-os.environ.setdefault("HB_MEMORY_FREE_GB", "64")
-os.environ.setdefault("HB_MEMORY_TOTAL_GB", "32")
-os.environ.setdefault("HB_SETTLE_S", "0.2")
-os.environ.setdefault("HB_SETTLE_MAX_S", "1")
-os.environ.setdefault("HB_FORCE_AFTER_S", "1")
 PASS, FAIL = [], []
 
 
@@ -108,36 +101,57 @@ def drill_model_item_needs_a_battery(tmp):
         _restore_state_dir(saved)
 
 
-def drill_battery_runs_only_the_cases_a_change_adds(tmp):
-    """Scope new (the owner's bound on spend): the battery picks only the golden cases the tip
-    holds and the base does not, hands the runner exactly those, and a set the change added
-    nothing to reads UNMEASURED by name, never run."""
-    import subprocess
+def drill_battery_runs_only_the_cases_an_item_cites(tmp):
+    """Scope new (the owner's bound on spend): the battery runs only the golden cases a model
+    item cites under `golden`, hands the runner exactly those, refuses an id the golden file
+    and its territories do not hold, and an item citing none reads UNMEASURED by name, never run."""
     from types import SimpleNamespace
     from hb.contract import battery
     repo = tmp / "golden-repo"
-    (repo / "evals").mkdir(parents=True, exist_ok=True)
-    g = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.email=d@d", "-c", "user.name=d", *a],
-                                  capture_output=True, text=True)
-    g("init", "-q")
-    base = {"k": 3, "families": ["pull", "order"], "cases": [{"id": "p-1", "family": "pull"}, {"id": "o-1", "family": "order"}]}
-    (repo / "evals" / "golden.json").write_text(json.dumps(base), encoding="utf-8")
-    g("add", "-A"); g("commit", "-qm", "base")
-    base_sha = g("rev-parse", "HEAD").stdout.strip()
-    tip = dict(base, cases=base["cases"] + [{"id": "p-2", "family": "pull"}, {"id": "p-3", "family": "pull"}])
-    (repo / "evals" / "golden.json").write_text(json.dumps(tip), encoding="utf-8")
-    g("commit", "-qam", "tip")
-    c = {"battery": {"command": "python run.py", "golden": "evals/golden.json", "scope": "new"}}
-    check("scope new: the config's scope is read", battery.new_only(c) and not battery.new_only({"battery": {}}))
-    check("scope new: only the cases the change added to the set are picked",
-          battery.new_case_ids(repo, c, base_sha, "pull") == ["p-2", "p-3"], battery.new_case_ids(repo, c, base_sha, "pull"))
-    check("scope new: a set the change left alone has none", battery.new_case_ids(repo, c, base_sha, "order") == [])
-    argv = battery._argv(["python", "run.py"], {"battery": "pull", "ids": ["p-2", "p-3"]}, {}, 1, tmp / "out")
-    check("scope new: the runner is handed exactly those cases", argv[argv.index("--ids") + 1] == "p-2,p-3", argv)
+    (repo / "evals" / "territories").mkdir(parents=True, exist_ok=True)
+    golden = {"k": 3, "families": ["pull", "order"], "cases": [{"id": "p-1", "family": "pull"}]}
+    (repo / "evals" / "golden.json").write_text(json.dumps(golden), encoding="utf-8")
+    territory = {"cases": [{"id": "p-2", "family": "pull", "steps": [{"say": "pulled 3 whole"}]}, {"id": "o-1", "family": "order"}]}
+    (repo / "evals" / "territories" / "inventory.json").write_text(json.dumps(territory), encoding="utf-8")
+    c = {"battery": {"command": "python run.py", "golden": "evals/golden.json"}}
+    git = ["git", "-C", str(repo), "-c", "user.email=d@d", "-c", "user.name=d"]
+    subprocess.run(["git", "init", "-q", str(repo)], capture_output=True)
+    subprocess.run(git + ["add", "-A"], capture_output=True)
+    subprocess.run(git + ["commit", "-qm", "the golden cases at the base"], capture_output=True)
+    base = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    check("one try: a change that touches no golden case adds or rewrites none", battery.changed_ids(repo, c, base) == set(),
+          battery.changed_ids(repo, c, base))
+    rewritten = {"cases": [dict(territory["cases"][0], steps=[{"say": "pulled 4 whole"}]), territory["cases"][1]]}
+    (repo / "evals" / "territories" / "inventory.json").write_text(json.dumps(rewritten), encoding="utf-8")
+    (repo / "evals" / "golden.json").write_text(json.dumps(dict(golden, cases=golden["cases"] + [{"id": "p-3", "family": "pull"}])),
+                                                encoding="utf-8")
+    check("one try: the cases a change adds or rewrites are told from the kept ones, in the golden file and its territories",
+          battery.changed_ids(repo, c, base) == {"p-2", "p-3"} and battery.changed_ids(repo, {"battery": {}}, base) is None,
+          battery.changed_ids(repo, c, base))
+    labelled = {"cases": [dict(territory["cases"][0], behavior="a bare pull is in units"), territory["cases"][1]]}
+    (repo / "evals" / "golden.json").write_text(json.dumps(golden), encoding="utf-8")
+    (repo / "evals" / "territories" / "inventory.json").write_text(json.dumps(labelled), encoding="utf-8")
+    check("one try: a change to a key the product names under battery.labels rewrites no case",
+          battery.changed_ids(repo, {"battery": dict(c["battery"], labels=["behavior"])}, base) == set()
+          and battery.changed_ids(repo, c, base) == {"p-2"}, battery.changed_ids(repo, c, base))
+    (repo / "evals" / "territories" / "inventory.json").write_text(json.dumps(territory), encoding="utf-8")
+    check("scope new: the cases an item cites are the ones picked",
+          battery.cited_ids({"battery": "pull", "golden": ["p-1", "p-2"]}) == ["p-1", "p-2"])
+    unknown = battery.unknown_golden_ids(repo, c, [{"item": "M-01", "golden": ["p-2", "p-9"]}])
+    check("golden: an id the golden file and its territories do not hold is named", unknown == ["M-01 cites golden case p-9, which is not in golden.json or its territories"], unknown)
+    (repo / "app" / "orders").mkdir(parents=True, exist_ok=True)
+    (repo / "app" / "orders" / "golden.json").write_text(json.dumps({"cases": [{"id": "o-2", "family": "order"}]}), encoding="utf-8")
+    beside = {"battery": dict(c["battery"], cases="app/*/golden.json")}
+    check("golden: a case file battery.cases names beside its code is read, and its new case told from the base's",
+          battery.unknown_golden_ids(repo, beside, [{"item": "M-03", "golden": ["o-2"]}]) == []
+          and battery.unknown_golden_ids(repo, c, [{"item": "M-03", "golden": ["o-2"]}]) != []
+          and "o-2" in battery.changed_ids(repo, beside, base), battery.changed_ids(repo, beside, base))
+    argv = battery._argv(["python", "run.py"], {"battery": "pull", "ids": ["p-1", "p-2"]}, {}, 1, tmp / "out")
+    check("scope new: the runner is handed exactly those cases", argv[argv.index("--ids") + 1] == "p-1,p-2", argv)
     j = SimpleNamespace(append=lambda *a, **k: None, dir=tmp, run_id="drill-new")
-    row, _ = battery.run_one(j, c, {"item": "M-02", "held_by": "model", "battery": "order", "ids": []}, {}, repo, tmp, 1, base_sha)
-    check("scope new: a set with no added case reads UNMEASURED by name and never runs",
-          row["state"] == "UNMEASURED" and row["substate"] == "no-battery" and "adds no golden case" in row["observed"], row)
+    row, _ = battery.run_one(j, c, {"item": "M-02", "held_by": "model", "battery": "order", "ids": []}, {}, repo, tmp, 1, None)
+    check("scope new: an item citing no case reads UNMEASURED by name and never runs",
+          row["state"] == "UNMEASURED" and row["substate"] == "no-battery" and "cites no golden case" in row["observed"], row)
 
 
 def drill_venue_facts_name_the_venue_env(tmp):
@@ -294,9 +308,8 @@ if cs != "nosummary":
 def _battery_cfg(tmp):
     runner = tmp / "runner.py"
     runner.write_text(RUNNER, encoding="utf-8")
-    # the runner takes its admission grant in the drill's own state folder
     return {"battery": {"command": f"{Path(sys.executable).as_posix()} {runner.as_posix()}"},
-            "state_dir": str(tmp / ".context" / "harness"), "machine": {"poll_s": 0.05}}
+            "state_dir": str(tmp / ".context" / "harness")}
 
 
 def _battery_items(case_set):
@@ -335,7 +348,7 @@ def drill_battery(tmp):
             v = verdict.classify(row)
             check(f"battery: a runner whose output {word} is UNMEASURED, the environment's, by name",
                   row["state"] == "UNMEASURED" and v["cause_class"] == "environment" and v["signature"] == "battery-runner"
-                  and not verdict.is_fixable(row) and word in row["observed"], (row, v))
+                  and word in row["observed"], (row, v))
 
         # no runner on the product, or a set the runner does not know: UNMEASURED "no battery" by name
         for cfg_, cs, why in (({}, "pull", "no runner"), (c, "unknown", "unknown case set")):
@@ -352,12 +365,10 @@ def drill_battery(tmp):
         # a tester find on a WORKS row is a product red naming the find, and the reducer folds it
         found = ["'pull the usual for the bar': the card asked which bar instead of using the one station"]
         env = _Env(rows={"B-01": {"state": "UNMEASURED", "substate": "not-driven", "found": found}})
-        from hb.record.journal import Journal
-        Journal("drill-battery-find").append("loop-open", branch="b")
         j, res = _run_drive(tmp, env, _battery_items("pull"), c=c, name="drill-battery-find")
         row = next(r for r in res["report"]["items"] if r["item"] == "B-01")
         check("battery: a find on a WORKS row makes it BROKEN naming the find", row["state"] == "BROKEN"
-              and row["found"] == found and found[0] in row["observed"] and verdict.is_fixable(row), row)
+              and row["found"] == found and found[0] in row["observed"], row)
         from hb.runner.schemas import check_verify
         bad = check_verify({"venue": "v", "served_sha": "s", "items": [_receipt("B-01", found="one string")]})
         check("battery: the report refuses a find that is not a list of sentences", any("found" in p for p in bad), bad)
@@ -374,7 +385,7 @@ def drill_battery(tmp):
 
 
 def drill_battery_record(tmp):
-    """The previous score was the newest record on any branch: a sibling slice, another k, a
+    """The previous score was the newest record on any branch: a sibling run, another k, a
     grown set. It is now the newest record of the same set, k and cases whose tip is an
     ancestor of this run's base; the record prints pass^k against it, and a run that drops a
     case the set held last time is malformed."""
@@ -389,10 +400,10 @@ def drill_battery_record(tmp):
     git("init", "-q", "-b", "dev")
     git("commit", "-q", "--allow-empty", "-m", "seed")
     merged = head()
-    git("commit", "-q", "--allow-empty", "-m", "the merged slice")
+    git("commit", "-q", "--allow-empty", "-m", "the merged run")
     base = head()
     git("checkout", "-q", "-b", "sibling", merged)
-    git("commit", "-q", "--allow-empty", "-m", "a sibling slice, never merged")
+    git("commit", "-q", "--allow-empty", "-m", "a sibling run, never merged")
     sibling = head()
     git("checkout", "-q", "dev")
     ids = ["pull-01", "pull-02"]
@@ -442,37 +453,7 @@ def drill_battery_record(tmp):
           and written["pull"]["pass_k"] == 1.0, on_disk)
 
 
-def drill_success_block(tmp):
-    from hb.record import success
-    from hb.contract import contract
-    body = ("## GOAL\n- when a pull is said, then the card is right\n\n## Success\n"
-            "- number: pull cards OK with no edit\n  read: Analytics\n  today: 6 of 10\n  target: 9 of 10\n"
-            "  when: about two weeks after the merge\n- number: pull pass^k\n  read: the battery\n  today: 0.93\n"
-            "  target: 0.99\n  when: 10 days after merge\n\n## Rulings\nnone\n")
-    entries = success.parse(contract._section(body, "Success"))
-    check("success: every entry parses with its keys", len(entries) == 2 and entries[0]["read"] == "Analytics"
-          and entries[0]["target"] == "9 of 10" and entries[1]["read"] == "the battery", entries)
-    check("success: the due span is read from the block, two weeks and ten days", entries[0]["after_days"] == 14
-          and entries[1]["after_days"] == 10, [e["after_days"] for e in entries])
-    check("success: a block without a span reads None", success.parse("- number: x\n  when: whenever")[0]["after_days"] is None)
-    words = success.parse("- number: x\n  when: seven days on\n- number: y\n  when: nine weeks\n- number: z\n  when: a fortnight after")
-    check("success: seven, nine and a fortnight are spans", [e["after_days"] for e in words] == [7, 63, 14], words)
-    bad = success.problems(success.parse("- number: x\n  when: whenever the owner asks"))
-    check("success: an entry with no span is refused at parse time, by name", len(bad) == 1 and "`x`" in bad[0], bad)
-    check("success: an unreadable merge time dates nothing", success.merged_time("not a time") is None
-          and success.merged_time(None) is None)
-    check("success: no block parses to nothing", success.parse(contract._section(body, "Nothing")) == [])
-    due = success.due(entries, "2026-10-14T12:00:00Z")
-    check("success: the due date counts from the merge", due[0]["due"] == "2026-10-28" and due[1]["due"] == "2026-10-24", due)
-    text = "\n".join(success.lines(due))
-    check("success: the lines carry the number, the source, today, the target and the due date",
-          "Analytics" in text and "today 6 of 10" in text and "due 2026-10-28" in text, text)
-    rendered = contract.render({"goal": "g", "issue": "#1", "source": "manifest", "items": [], "success": entries})
-    check("success: the contract renders the block beside the items", "## Success" in rendered and "Analytics" in rendered)
-
-
-DRILLS = [drill_model_item_needs_a_battery, drill_battery_runs_only_the_cases_a_change_adds, drill_venue_facts_name_the_venue_env, drill_one_seat, drill_battery, drill_battery_record,
-          drill_success_block]
+DRILLS = [drill_model_item_needs_a_battery, drill_battery_runs_only_the_cases_an_item_cites, drill_venue_facts_name_the_venue_env, drill_one_seat, drill_battery, drill_battery_record]
 
 
 def main():

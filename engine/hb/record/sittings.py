@@ -1,33 +1,34 @@
-"""hb.record.sittings - the sitting records, kept off this machine.
+"""hb.record.sittings - a sitting's studio, and the end of its life on a machine.
 
-    hb sittings sync [--dry-run]
+    hb sittings close <slug> [--dry-run]
+    hb sittings studio-up <slug> --worktree <path> [--name <venue>]
+    hb sittings studio-down <slug> [--dry-run]
 
-A sitting's record (the briefs, the rulings, the reviews, the bundle) lives under
-`paths.sittings_dir`; the crops a contract pins live under `paths.design_dir` in the product
-repo. When the sittings dir is its own git checkout (the record's home is a separate
-repository), sync commits and pushes it. When it is a plain folder, sync mirrors every sitting
-folder and the local design records from the main checkout and every worktree, the newer file
-winning, into the private repository named by `sittings.backup_repo` ("owner/name") and pushes
-that. A file that looks like it holds a secret, or is too large for a repository, is left out
-and named in the answer, never pushed.
+A sitting hands a factory one thing: the contract and the pictures it cites, files in the product's
+repository that the run carries into its worktree and its PR (hb.beats.here). What a sitting keeps for
+itself (its notes, the venues it declared, which of its contracts landed) lives in the product's state
+under `sittings/<slug>/`, on this machine, and is nobody's input.
+
+`close` is the end of a sitting's life on a machine: it removes the worktrees whose branch the sitting made
+(`studio/<slug>*`, `sitting/<slug>*`), each pushed first and unlinked of every junction before git touches
+it, takes down the venues the sitting declared in `studio.json` (`{"venues": [...]}`) through the venue
+door, and names whatever it could not remove. The closeout calls it once every contract naming the
+sitting's studio has landed (`landed.json`, one row per landed contract); a sitting that ends with nothing
+to build calls it itself.
+
+`studio-up` is the one way a sitting stands a studio: it brings the venue up and writes its name to
+`studio.json` in the same call, so no venue a sitting started is unknown to its close. `studio-down`
+takes those venues down and keeps the worktrees, at the signed contract: the studio stays the factory's
+reference and a re-freeze brings it back up.
 """
-import re
-import shutil
+import json
 import subprocess
 from pathlib import Path
 
-from hb.rig import versions
-from hb.rig.common import _P, canon, cfg, now_iso, out
+from hb.rig.common import _unlink_reparse_points, canon, now_iso, out, run, state_dir
+from hb.venue import adapter
 
-MAX_MB = 20
-SECRET_NAME = re.compile(r"(^|[\\/])(\.env(\..*)?|.*\.pem|.*\.key|.*credential.*|.*secret.*|.*token.*)$", re.I)
-# shaped like a real key, never a word that happens to hold "sk-" or picture data that spells AKIA
-SECRET_TEXT = re.compile(
-    r"((?<![A-Za-z0-9-])sk-(?:ant-|proj-)?[A-Za-z0-9_]{32,}|(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
-    r"|(?<![A-Za-z0-9+/])AKIA[0-9A-Z]{16}(?![A-Za-z0-9+/])|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|(?<![A-Za-z0-9+/_-])eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"
-    r"|(?i:client_secret|api_key|apikey|password|service_role)[\"']?\s*[:=]\s*[\"'][^\"'\s<>{}$]{16,}[\"'])")
-TEXT_SUFFIX = (".md", ".txt", ".json", ".yaml", ".yml", ".py", ".js", ".ts", ".html", ".css", ".csv", ".sh", ".toml")
+SITTING_BRANCH_PREFIXES = ("studio/", "sitting/")
 
 
 def _git(cwd, *args, timeout=600):
@@ -36,113 +37,158 @@ def _git(cwd, *args, timeout=600):
     return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
 
 
-def sources(root):
-    """(label, folder) for every place sitting records live: the main checkout and each worktree."""
-    trees = [Path(root)]
+def sitting_dir(slug):
+    return state_dir() / "sittings" / slug
+
+
+def _studio_slug(branch):
+    """`studio/<slug>` names the sitting `<slug>`; the branch is a manifest's `studio.branch`."""
+    return (branch or "").removeprefix("studio/") or None
+
+
+def mark_landed(studio_branch, manifest, run_id, pr, sha):
+    """One row in the sitting's landed.json for the manifest a merged run built."""
+    slug = _studio_slug(studio_branch)
+    if not slug:
+        return None
+    p = sitting_dir(slug) / "landed.json"
+    rows = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
+    if not any(r.get("manifest") == manifest for r in rows):
+        rows.append({"manifest": manifest, "run": run_id, "pr": pr, "sha": sha, "at": now_iso()})
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    return slug
+
+
+def manifests_naming(studio_branch, root, default_branch, manifest_dir):
+    """The manifest paths on origin/<default> whose `studio.branch` is this studio."""
+    rc, o, _ = run(["git", "-C", str(root), "ls-tree", "--name-only", f"origin/{default_branch}", manifest_dir.rstrip("/") + "/"], timeout=30)
+    named = []
+    for path in (o or "").splitlines():
+        if not path.endswith(".json"):
+            continue
+        rc, text, _ = run(["git", "-C", str(root), "show", f"origin/{default_branch}:{path}"], timeout=30)
+        try:
+            if ((json.loads(text) or {}).get("studio") or {}).get("branch") == studio_branch:
+                named.append(path)
+        except (ValueError, AttributeError):
+            continue
+    return named
+
+
+def closable(studio_branch, root, default_branch, manifest_dir):
+    """(closable, waiting): every manifest naming the studio has a landed row, or the ones that do not."""
+    slug = _studio_slug(studio_branch)
+    p = sitting_dir(slug) / "landed.json"
+    landed = {r.get("manifest") for r in (json.loads(p.read_text(encoding="utf-8")) if p.exists() else [])}
+    waiting = [m for m in manifests_naming(studio_branch, root, default_branch, manifest_dir) if m not in landed]
+    return not waiting, waiting
+
+
+def _sitting_worktrees(root, slug):
     rc, o, _ = _git(root, "worktree", "list", "--porcelain")
-    trees += [Path(line[9:]) for line in o.splitlines() if line.startswith("worktree ") and Path(line[9:]) != Path(root)]
-    found = []
-    for t in trees:
-        for label, rel in (("sittings", _P("sittings_dir")), ("design", _P("design_dir"))):
-            if (t / rel).is_dir():
-                found.append((label, t / rel))
+    found, cur = [], {}
+    for ln in o.splitlines() + [""]:
+        if ln.startswith("worktree "):
+            cur = {"path": ln[9:].strip()}
+        elif ln.startswith("branch "):
+            cur["branch"] = ln[7:].strip().removeprefix("refs/heads/")
+        elif not ln.strip() and cur:
+            br = cur.get("branch") or ""
+            if any(br.startswith(f"{p}{slug}") for p in SITTING_BRANCH_PREFIXES):
+                found.append(cur)
+            cur = {}
     return found
 
 
-def withheld(path):
-    """Why this file is not copied, or None. A name or a line that looks like a secret keeps
-    the whole file out; so does a size no repository should carry."""
-    if SECRET_NAME.search(str(path)):
-        return "its name looks like a secret"
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return "unreadable"
-    if size > MAX_MB * 1024 * 1024:
-        return f"over {MAX_MB} MB"
-    if path.suffix.lower() in TEXT_SUFFIX:
-        try:
-            if SECRET_TEXT.search(path.read_text(encoding="utf-8", errors="replace")):
-                return "a line in it looks like a secret"
-        except OSError:
-            return "unreadable"
-    return None
+def close(slug, dry_run=False):
+    root = canon()
+    report = {"slug": slug, "worktrees": [], "venues": [], "left": []}
+    for w in _sitting_worktrees(root, slug):
+        br = w.get("branch")
+        pushed = bool(_git(root, "ls-remote", "--heads", "origin", br, timeout=120)[1].strip())
+        if not pushed:
+            report["left"].append(f"{w['path']}: {br} is not on the remote, push it first")
+            continue
+        if dry_run:
+            report["worktrees"].append({"path": w["path"], "branch": br, "would": "remove"})
+            continue
+        unlinked = _unlink_reparse_points(Path(w["path"]))
+        rc, _, e = _git(root, "worktree", "remove", "--force", w["path"], timeout=300)
+        if rc != 0:
+            report["left"].append(f"{w['path']}: {e[:200]}")
+            continue
+        _git(root, "branch", "-D", br)
+        report["worktrees"].append({"path": w["path"], "branch": br, "unlinked": len(unlinked), "removed": True})
+    _git(root, "worktree", "prune")
+    _venues_down(slug, dry_run, report)
+    report["verdict"] = "dry-run" if dry_run else ("closed" if not report["left"] else "left-behind")
+    return report
 
 
-def plan(root):
-    """{relative path: source file} with the newest copy of each file, and what was left out."""
-    newest, left = {}, []
-    for label, folder in sources(root):
-        for p in folder.rglob("*"):
-            if not p.is_file() or ".git" in p.parts or "node_modules" in p.parts:
-                continue
-            rel = f"{label}/{p.relative_to(folder).as_posix()}"
-            why = withheld(p)
-            if why:
-                left.append({"file": rel, "why": why})
-                continue
-            if rel not in newest or p.stat().st_mtime > newest[rel].stat().st_mtime:
-                newest[rel] = p
-    return newest, [x for i, x in enumerate(left) if x not in left[:i]]
+def declared_venues(slug):
+    """The venue names the sitting's studio.json declares."""
+    declared = sitting_dir(slug) / "studio.json"
+    return (json.loads(declared.read_text(encoding="utf-8")) if declared.exists() else {}).get("venues") or []
 
 
-def _sync_checkout(home, dry_run):
-    """The sittings dir is its own repository: commit what changed there and push it."""
-    _git(home, "add", "-A")
-    rc, status, _ = _git(home, "status", "--porcelain")
-    changed = len([l for l in status.splitlines() if l.strip()])
-    if dry_run:
-        out({"verdict": "dry-run", "home": str(home), "changed": changed}, 0)
-    if not changed:
-        rc, _, e = _git(home, "push", "-q")
-        out({"verdict": "current", "home": str(home), "pushed": rc == 0, **({"why": e[:200]} if rc else {})}, 0)
-    _git(home, "-c", "user.name=hb", "-c", "user.email=hb@local", "commit", "-q", "-m", f"sitting records {now_iso()[:16]}: {changed} files")
-    rc, _, e = _git(home, "push", "-q")
-    if rc != 0:
-        out({"verdict": "not-pushed", "why": e[:300], "home": str(home), "changed": changed}, 1)
-    out({"verdict": "synced", "home": str(home), "changed": changed}, 0)
+def _venues_down(slug, dry_run, report):
+    for name in declared_venues(slug):
+        if dry_run:
+            report["venues"].append({"name": name, "would": "down"})
+            continue
+        # studio.json names the product's own venue, so the product's down command takes it, never hb's run venue
+        ok, tail = adapter.down(name, timeout=900)
+        report["venues"].append({"name": name, "down": ok})
+        if not ok:
+            report["left"].append(f"venue {name}: {tail[-200:]}")
+
+
+def declare_venue(slug, name):
+    """The venue joins studio.json once, before it is up, so a crash mid-up still leaves it closable."""
+    venues = declared_venues(slug)
+    if name not in venues:
+        path = sitting_dir(slug) / "studio.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"venues": venues + [name]}, indent=2) + "\n", encoding="utf-8")
+
+
+def studio_up(slug, worktree, name=None):
+    name = name or f"studio-{slug}"
+    declare_venue(slug, name)
+    receipt, why = adapter.up(name, worktree)
+    if not receipt:
+        return {"verdict": "not-up", "slug": slug, "venue": name, "why": why}
+    return {"verdict": "up", "slug": slug, "venue": name, "receipt": receipt}
+
+
+def studio_down(slug, dry_run=False):
+    report = {"slug": slug, "venues": [], "left": []}
+    _venues_down(slug, dry_run, report)
+    report["verdict"] = "dry-run" if dry_run else ("down" if not report["left"] else "left-behind")
+    return report
 
 
 def cmd_sittings(a):
-    c = cfg()
-    home = canon() / _P("sittings_dir")
-    if (home / ".git").exists():
-        _sync_checkout(home, getattr(a, "dry_run", False))
-    repo = (c.get("sittings") or {}).get("backup_repo")
-    if not repo:
-        out({"verdict": "no-repo", "why": f"{home} is not a git checkout and sittings.backup_repo is not set in harness-config.json"}, 2)
-    files, left = plan(canon())
-    clone = versions.home() / "sittings" / repo.replace("/", "__")
-    if getattr(a, "dry_run", False):
-        out({"verdict": "dry-run", "repo": repo, "files": len(files), "left_out": left[:60], "clone": str(clone)}, 0)
-    if not (clone / ".git").is_dir():
-        clone.parent.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(["gh", "repo", "clone", repo, str(clone)], capture_output=True, text=True)
-        if r.returncode != 0:
-            out({"verdict": "no-clone", "why": (r.stderr or "")[:300], "repo": repo}, 2)
-    else:
-        _git(clone, "pull", "-q", "--rebase")
-    copied = 0
-    for rel, src in files.items():
-        dst = clone / rel
-        if dst.exists() and dst.stat().st_size == src.stat().st_size and dst.stat().st_mtime >= src.stat().st_mtime:
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        copied += 1
-    _git(clone, "add", "-A")
-    rc, status, _ = _git(clone, "status", "--porcelain")
-    if not status:
-        out({"verdict": "current", "repo": repo, "files": len(files), "left_out": left[:60]}, 0)
-    _git(clone, "-c", "user.name=hb", "-c", "user.email=hb@local", "commit", "-q", "-m",
-         f"sitting records {now_iso()[:16]}: {copied} files")
-    rc, _, e = _git(clone, "push", "-q", "origin", "HEAD")
-    if rc != 0:
-        out({"verdict": "not-pushed", "why": e[:300], "repo": repo, "copied": copied}, 1)
-    out({"verdict": "synced", "mirror": repo, "files": len(files), "copied": copied, "left_out": left[:60]}, 0)
+    if not a.slug:
+        out({"verdict": "no-slug", "why": f"hb sittings {a.op} <slug>"}, 2)
+    if a.op == "studio-up":
+        if not a.worktree:
+            out({"verdict": "no-worktree", "why": "hb sittings studio-up <slug> --worktree <the studio's worktree>"}, 2)
+        r = studio_up(a.slug, a.worktree, a.name)
+        out(r, 0 if r["verdict"] == "up" else 1)
+    if a.op == "studio-down":
+        r = studio_down(a.slug, getattr(a, "dry_run", False))
+        out(r, 0 if r["verdict"] in ("down", "dry-run") else 1)
+    r = close(a.slug, getattr(a, "dry_run", False))
+    out(r, 0 if r["verdict"] in ("closed", "dry-run") else 1)
 
 
 def register(sub):
-    s = sub.add_parser("sittings", help="sync the sitting records: push their own checkout, or mirror them to the private repository in the config")
-    s.add_argument("op", choices=("sync",))
+    s = sub.add_parser("sittings", help="a sitting's studio: studio-up stands it and declares it, studio-down takes it down, "
+                                        "close sweeps a finished sitting's worktrees and venues")
+    s.add_argument("op", choices=("close", "studio-up", "studio-down"))
+    s.add_argument("slug", nargs="?")
+    s.add_argument("--worktree", help="studio-up: the studio's worktree")
+    s.add_argument("--name", help="studio-up: the venue's name (default studio-<slug>)")
     s.add_argument("--dry-run", dest="dry_run", action="store_true")

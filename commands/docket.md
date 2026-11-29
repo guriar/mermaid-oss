@@ -1,6 +1,6 @@
 ---
-description: "The docket walk. Use when the owner wants to rule on what agents raised, or when a session must file a discovery. Every item is born with a measured CAUSE, a DESIRED state, a cause CLASS, and a LANE (hotfix, slice, sitting, ruling, rig). The walk reads by lane, the owner rules, and approved items file as issues in the lane's template: one hotfix issue per cause, seven-section slice bodies, sitting topics. RULE and CALL stay owner-only."
-argument-hint: "[wave slug; omit for the global queue]"
+description: "The docket walk. Use when the owner wants to rule on what agents raised, or when a session must file a discovery. Every item is born with a measured CAUSE, a DESIRED state, a cause CLASS, and a LANE (finding, factory, sitting, ruling, rig). The walk reads by lane, the owner rules, and approved items go where the lane says: a line on the product's one findings list, one factory issue per outcome, sitting topics. RULE and CALL stay owner-only."
+argument-hint: "[a lane; omit for every lane]"
 allowed-tools: "Bash, Edit, Write, Read, Glob, Grep, Skill, Agent, TaskCreate, TaskUpdate, TaskOutput, ToolSearch, PushNotification"
 ---
 
@@ -22,7 +22,7 @@ A docket item is a **cause**, not a symptom. Each carries:
   or design record it must satisfy;
 - `--cause-class` one of `defect` (this line is wrong), `missing-invariant` (nothing forbade
   it), `wrong-seam` (the logic lives in the wrong layer), `environment` (host or tooling);
-- `--lane` one of `hotfix`, `slice`, `sitting`, `ruling`, `rig`.
+- `--lane` one of `finding`, `factory`, `sitting`, `ruling`, `rig`.
 - `--needs-ruling` on a work item that also waits on the owner's word (a REVIEW cannot
   take the ruling lane; this flag is how the walk sees it).
 - `--link <id>` for a different cause at a file:line an open item already names; the same
@@ -31,10 +31,9 @@ A docket item is a **cause**, not a symptom. Each carries:
   `none: <what was swept>`.
 
 Lane test, in order: **rig** when the cause is the harness or its tooling, never the
-product. **hotfix** when one territory, no migration, no new dependency, no
-request field added or removed, no auth or guarded path, no mock needed. **slice** when the
-shape is known but a hotfix gate fails. **sitting** when taste or a new surface is involved.
-An agent that shapes a taste question has quietly ruled it, so when in doubt between slice
+product. **finding** when it is a defect outside the work at hand, for the owner's one findings list.
+**factory** when it is an outcome to build. **sitting** when taste or a new surface is involved.
+An agent that shapes a taste question has quietly ruled it, so when in doubt between factory
 and sitting, sitting.
 
 Symptoms that share a cause are ONE item. Symptoms that do not are separate items even in
@@ -42,8 +41,8 @@ the same territory; grouping by territory is how causes got buried.
 
 ```
 $HB docket add --type RULE|REVIEW|CALL|LIVE|PROPOSAL|BATCH --title "..." --plain "..." \
-   --cause "..." --desired "..." --cause-class defect --lane hotfix \
-   [--recurrence "..."] [--rec "..."] [--body "<evidence>"] [--wave <slug>] [--discovered-by "#N"]
+   --cause "..." --desired "..." --cause-class defect --lane finding \
+   [--recurrence "..."] [--rec "..."] [--body "<evidence>"] [--discovered-by "#N"]
 ```
 
 ## The walk
@@ -52,9 +51,8 @@ $HB docket add --type RULE|REVIEW|CALL|LIVE|PROPOSAL|BATCH --title "..." --plain
    threshold, no product trade-off, and no competing option execute now: `verdict approved
    --note "consent-by-default; veto window to <date+3d>"`, one digest line each. RULE and
    CALL never consent by default.
-1. `$HB docket list --status open [--wave <slug>]` and read the entries. After a wave closes,
-   the rig lane is walked before the next wave launches, because those items make the next
-   wave cheaper. Present each lane's count, then walk items. Lead with `plain`,
+1. `$HB docket list --status open` and read the entries. The rig lane is walked first, because
+   those items make every later run cheaper. Present each lane's count, then walk items. Lead with `plain`,
    then cause and desired in one breath each, then the recommendation. Technical title and
    evidence stay one drill-down away. Batch obvious runs ("discard all six?") but never a
    RULE or PROPOSAL. Items under **UNLANED** predate v3: backfill before presenting
@@ -65,30 +63,23 @@ $HB docket add --type RULE|REVIEW|CALL|LIVE|PROPOSAL|BATCH --title "..." --plain
    revisit condition.
 3. **Draft, then file, by lane.** For each approved work item fill the lane's template from
    the item into `.context/harness/docket-actions/dk-N-<lane>.md`:
-   - **hotfix** → `templates/hotfix-issue.md`: symptom, where, reproduce, cause, desired,
-     recurrence, fence with the eligibility checklist pre-answered, done-when assertions.
-     Fill the placeholders the docket does not carry (route, viewport, steps, files, the
-     assertions). File one issue per item, labels `hotfix` + territory. The owner points
-     `/hotfix #N` at it.
-   - **slice** → `templates/slice-issue.md`, the seven-section body of the slicing doc at
-     `paths.slicing_doc`. A slice needs rules in the contract; run the shaping pass
-     first (an opus agent at medium drafts the proto-contract with rule ids, cases, states,
-     and the cut), the owner skims by exception, then
-     file it in that shape (through `/to-tickets` where the product has it) with the slicing
-     doctrine (the doc at `paths.slicing_doc`):
-     independence boundaries, no intra-wave edges, topic-sized, bundle by territory.
-     Anything needing taste flags `needs-sitting` and moves to the sitting lane.
+   - **finding** → one line on the product's one findings list (the issue the owner keeps for them): the
+     cause with its evidence and the desired state. Never an issue of its own.
+   - **factory** → one issue per outcome: the cause, the desired state with the ruling or register
+     line it cites, the evidence, and what done means in a few lines a factory can measure. When
+     the outcome needs rules, it goes to a sitting, which signs them. Anything needing taste flags `needs-sitting` and moves to the
+     sitting lane.
    - **sitting** → `templates/sitting-topic.md`: the problem in product language, what was
      measured, what the record already says with the register attached, open questions,
      size guess. File with label `sitting`; a design sitting opens on it.
    - **rig** items are never filed. An approved rig item is fixed in the session in the
-     harness's own repo, batched on the next rig train, and installed as the plugin after any
-     running wave closes; the verdict note names the commit.
+     harness's own repo and installed as the plugin, which a session picks up when it next starts;
+     the verdict note names the commit.
    - **ruling** items are ruled in the walk and never filed; a ruling that produces work is
      re-added as a new item in a work lane with its cause block.
+   Title each issue as the repo's AGENTS.md titles things; where it says nothing, `type(area): summary`.
    File through `$HB gh -- issue create --body-file <draft> --label <lane> ...`, only after
-   the verdict, never before. Wave-bound bundles carry `wave:<slug>-followups`; follow-up
-   waves land cold (no `wave:` or `autonomy:ready`), except P0 and security.
+   the verdict, never before.
 4. Close: `$HB docket list --status open`; read back what remains. One line: ruled N, filed N
    by lane, parked N, remaining N.
 
@@ -97,5 +88,5 @@ $HB docket add --type RULE|REVIEW|CALL|LIVE|PROPOSAL|BATCH --title "..." --plain
 - The recommendation is yours; the verdict is never yours.
 - An item with no cause is not presented; it is backfilled or discarded.
 - Never re-present a discarded item; supersede it if evidence changed.
-- `hb docket render` shows open counts by lane and age; an item past its revisit condition
-  surfaces there.
+- `$HB docket list --status parked` prints each parked item with its revisit condition; one
+  past its condition is presented again.

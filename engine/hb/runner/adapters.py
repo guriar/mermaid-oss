@@ -5,6 +5,10 @@ launch the CLI with a brief, where its output lands, how to read its usage line,
 and how to classify its exit. Adding a runtime is adding one entry here or in the
 product config's `runtimes` block; no brief and no stage changes.
 
+Two kinds: a CLI runtime (`cmd`) runs in the worktree and reads the tree itself; an API runtime
+(`kind: openai-compatible`) cannot read files, so the harness hands it a bundle (`bundle`) and
+parses its report from the reply.
+
 Exit classes: `ok` (a process that returned), `rate-limited` (wait for the reset,
 never respawn at once), `timeout` (the budget cut it; its tree is killed), `context` (its
 running context crossed the ceiling; it is relaunched on its progress file, A16),
@@ -17,9 +21,11 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.request
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from hb.venue import admission
 from hb.rig.common import cfg, run
 from hb.gates.gates import _kill_tree
 
@@ -70,8 +76,7 @@ SEAT_UTF8_ENV = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 DEFAULT_MODELS = {"claude": "opus", "codex": "gpt-5.5", "fake": "fake"}
 # Effort per seat, overridable under `seats.<role>.effort`. Thinking seats run
 # high or above; a driving seat is mostly waiting on a browser.
-DEFAULT_EFFORT = {"build": "high", "review": "xhigh", "fix": "medium", "verify": "medium",
-                  "codex": "high", "demo": "medium"}
+DEFAULT_EFFORT = {"review": "xhigh", "verify": "medium", "demo": "medium"}
 
 
 def seat_effort(role):
@@ -89,6 +94,18 @@ CODEX_CONFIG = ("agents.enabled=false", "skills.max_context_tokens=1",
                 # `default` is the standard tier; the owner's own `priority` (Fast) spends the
                 # plan's limits at 2.5x for gpt-5.5 (learn.chatgpt.com, Speed)
                 "service_tier=default")
+
+
+def _scratch_out(spec, scratch):
+    """A seat's tool spec with `{scratch}` filled by the seat's own folder, so what the tool writes (a browser's
+    screenshots and snapshots) lands beside the seat's report and never in the tree a session commits. A Playwright
+    MCP driver given no output folder gets that one."""
+    fill = lambda v: str(v).replace("{scratch}", str(scratch))
+    args = [fill(a) for a in spec.get("args") or []]
+    if any("@playwright/mcp" in a for a in args) and "--output-dir" not in args:
+        args += ["--output-dir", str(scratch)]
+    env = {k: fill(v) for k, v in (spec.get("env") or {}).items()}
+    return {"command": fill(spec["command"]), "args": args, **({"env": env} if env else {})}
 
 
 def codex_quiet_args(mcp_names):
@@ -201,7 +218,7 @@ def runtimes():
 
 def seat_runtime(role, override=None):
     """(runtime name, model) for a role: the CLI flag, else config `seats.<role>`,
-    else claude. The `seats` block is `{"build": {"runtime": "codex", "model": "gpt-5.5"}}`."""
+    else claude. The `seats` block is `{"review": {"runtime": "codex", "model": "gpt-5.5"}}`."""
     seats = cfg().get("seats") or {}
     spec = seats.get(role) if isinstance(seats.get(role), dict) else {}
     configured = spec.get("runtime") or "claude"
@@ -217,6 +234,15 @@ def probe(name, role=None):
     spec = runtimes().get(name)
     if not spec:
         return False, f"runtime `{name}` is not configured"
+    if is_api(spec):
+        missing = [k for k in API_KEYS if not spec.get(k)]
+        if missing:
+            return False, f"runtime `{name}` names no {', '.join(f'`{k}`' for k in missing)}"
+        if role != "review":
+            return False, f"runtime `{name}` reads a bundle, not the tree; it can sit only a review"
+        if not os.environ.get(spec["key_env"]):
+            return False, f"`{spec['key_env']}`, the key of runtime `{name}`, is not set on this host"
+        return True, "ok"
     exe = spec["cmd"][0]
     if exe == "python":
         return True, "pinned interpreter"
@@ -230,14 +256,14 @@ def probe(name, role=None):
 # Seats that read or drive never edit the tree; the allowed tools say so, and the second
 # reader's sandbox is read-only (Codex review 2026-09-21).
 # the stall window per role, minutes: a seat silent this long is relaunched
-STALL_MIN = {"build": 20, "fix": 20, "review": 10, "verify": 10, "codex": 10, "demo": 20}
+STALL_MIN = {"review": 10, "verify": 10, "demo": 20}
 
 
 def stall_seconds(role):
     return STALL_MIN.get(role, 10) * 60
 
 
-READ_ONLY_ROLES = ("review", "verify", "discovery", "codex")
+READ_ONLY_ROLES = ("review", "verify")
 READ_TOOLS = "Bash,Read,Write,Glob,Grep"
 CODEX_EFFORT_CEILING = ("minimal", "low", "medium", "high")
 
@@ -290,11 +316,6 @@ def _activity(cwd, run_dir, so, se):
     return tuple(sig)
 
 
-def _cut_requested(run_dir):
-    from hb.record import control
-    return control.cut_requested(run_dir)
-
-
 def seat_settings(out_dir):
     """The settings a Claude seat starts with: its Bash and Agent calls pass through `seatguard`,
     which refuses a command that waits on the wall clock (a verifier slept three hours for a
@@ -312,21 +333,11 @@ def seat_settings(out_dir):
     return path
 
 
-# A17: the builder alone may spawn helpers (a browser driver, a check runner), foreground only
-HELPER_ROLES = ("build",)
-
-
 def role_tools(role):
     """The tool names a seat of `role` takes, and nothing else (resource ruling 7): a tester
-    drives the venue's `ui`, and so do the builder's browser helpers (Q6); every other seat
+    drives the venue's `ui`; every other seat
     takes none. The spec of each comes from the caller as `launch(tools=)`."""
-    return ("ui",) if role in ("verify", "discovery") + HELPER_ROLES else ()
-
-
-def seat_kind(role):
-    """The admission kind of a seat: its role and what it loads, so a peak measured while a seat
-    loaded more than it does now never prices it (resource ruling 9)."""
-    return f"seat:{role}:strict-{'+'.join(role_tools(role)) or 'none'}"
+    return ("ui",) if role == "verify" else ()
 
 
 def personal_plugins():
@@ -345,7 +356,7 @@ CONTEXT_CEILING = 600000
 
 
 def context_ceiling():
-    """The running context at which a build seat is cut and relaunched on its own progress
+    """The running context at which a driving seat is cut and relaunched on its own progress
     file: config `seats.context_ceiling`, else 600k tokens."""
     from hb.rig.common import cfg_or_empty
     return int((cfg_or_empty().get("seats") or {}).get("context_ceiling") or CONTEXT_CEILING)
@@ -356,11 +367,12 @@ def launch(name, role, brief_path, cwd, out_dir, model="", timeout_s=3600, env=N
     """Run the seat's CLI. Returns a dict the journal can store: rc, exit_class,
     seconds, stdout and stderr paths, usage (or None), and the command that ran.
 
-    The loop cuts a seat for four reasons only: a STALL (no activity for `stall_s`),
-    a `cut` line in the run's control file, its running context past `context_ceiling`
-    (A16), or the fuse `timeout_s`. `tools` maps a tool name to the spec a seat of a role in
+    The loop cuts a seat for three reasons only: a STALL (no activity for `stall_s`),
+    its running context past `context_ceiling` (A16), or the fuse `timeout_s`. `tools` maps a tool name to the spec a seat of a role in
     `role_tools` starts (adapter.ui_driver); without it the seat starts no browser tool."""
     spec = runtimes()[name]
+    if is_api(spec):
+        return launch_api(name, spec, role, brief_path, cwd, out_dir, timeout_s, env or {})
     model = model or DEFAULT_MODELS.get(name, "")
     # out_dir is <run_dir>/seats/<seat-n>; the report and the evidence dir both live
     # under run_dir.
@@ -373,14 +385,10 @@ def launch(name, role, brief_path, cwd, out_dir, model="", timeout_s=3600, env=N
         # the tool specs come from the venue (`venue.ui.driver`), each started by its own command
         mcp = Path(out_dir) / "mcp.json"
         Path(out_dir).mkdir(parents=True, exist_ok=True)
-        servers = {n: {"command": s["command"], "args": list(s.get("args") or []),
-                       **({"env": s["env"]} if s.get("env") else {})} for n, s in tools.items() if s}
+        servers = {n: _scratch_out(s, Path(out_dir) / "scratch") for n, s in tools.items() if s}
         mcp.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
         i = cmd.index("--allowedTools")
         cmd[i + 1] = cmd[i + 1] + "".join(f",mcp__{n}" for n in servers)
-    if name == "claude" and "--allowedTools" in cmd and role in HELPER_ROLES:
-        i = cmd.index("--allowedTools")
-        cmd[i + 1] = cmd[i + 1] + ",Agent"
     if name == "claude" and "--allowedTools" in cmd:
         # a seat starts only the tool servers its role declares, never the owner's own: the
         # strict flag drops every server not in this file (resource ruling 7)
@@ -427,7 +435,6 @@ def launch(name, role, brief_path, cwd, out_dir, model="", timeout_s=3600, env=N
             p = subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.PIPE, stdout=fo,
                                  stderr=fe, env=child_env, text=True, encoding="utf-8",
                                  start_new_session=(os.name != "nt"))
-            admission.watch(p.pid)
         except FileNotFoundError as ex:
             return {"rc": None, "exit_class": "missing", "seconds": 0.0, "cmd": cmd,
                     "stdout": str(so), "stderr": str(se), "usage": None, "why": str(ex)}
@@ -459,9 +466,7 @@ def launch(name, role, brief_path, cwd, out_dir, model="", timeout_s=3600, env=N
             if context_ceiling:
                 held, context_at = running_context(so, context_at)
                 context_now = held if held is not None else context_now
-            if _cut_requested(run_dir):
-                exit_class, why = "cut", "the conductor cut this seat"
-            elif context_ceiling and context_now >= context_ceiling:
+            if context_ceiling and context_now >= context_ceiling:
                 exit_class, why = "context", f"its context reached {context_now} tokens, past the ceiling {context_ceiling}"
             elif now - last_change > stall_s:
                 exit_class, why = "stalled", f"no commit, edit, progress line or output for {int(stall_s // 60)} min"
@@ -601,3 +606,143 @@ def read_usage(kind, stdout_path, stderr_path):
             return {"total_tokens": int(m.group(1).replace(",", ""))}
         return None
     return None
+
+
+# ── the API kind: any OpenAI-compatible chat endpoint ─────────────────────
+
+API_KIND = "openai-compatible"
+API_KEYS = ("base_url", "model", "key_env", "context_tokens")
+# shortcut: four characters to a token is an estimate, not the endpoint's tokenizer; enough to trim by whole files
+CHARS_PER_TOKEN = 4
+# the prompt may fill three quarters of the context; the reply takes the rest
+PROMPT_SHARE = 0.75
+RETRY_AFTER_MAX_S = 300
+API_PREAMBLE = ("You cannot read files or run commands. Everything you may read is below: your brief, the diff "
+                "from the base, the product's AGENTS.md and the full text of every touched file, except any "
+                "file named under `Left out of this bundle`. Quote only what is here. Reply with the report your "
+                "brief's schema gives, as one fenced ```json block and nothing else; the harness writes it to "
+                "OUTPUT_PATH and fills its envelope.")
+
+
+def is_api(spec):
+    return (spec or {}).get("kind") == API_KIND
+
+
+class BundleTooBig(ValueError):
+    """The brief and the diff alone pass the endpoint's context; no trim can make them fit."""
+
+
+def bundle(brief, cwd, base_sha, context_tokens):
+    """(the prompt, the files left out): the preamble, the brief, the diff, the product's AGENTS.md and
+    every touched file whole, under the endpoint's context; a file that would pass it is left out
+    whole and named, never cut."""
+    _, diff, _ = run(["git", "-C", str(cwd), "diff", base_sha], timeout=120)
+    _, names, _ = run(["git", "-C", str(cwd), "diff", "--name-only", base_sha], timeout=60)
+    head = f"{API_PREAMBLE}\n\n{brief.rstrip()}\n\n## Diff\n\n```diff\n{diff}\n```\n"
+    budget = int(int(context_tokens) * CHARS_PER_TOKEN * PROMPT_SHARE)
+    if len(head) > budget:
+        raise BundleTooBig(f"the brief and the diff alone are about {len(head) // CHARS_PER_TOKEN} tokens, "
+                           f"past the {budget // CHARS_PER_TOKEN} the endpoint's context leaves for a prompt")
+    touched = [n.strip() for n in names.splitlines() if n.strip() and n.strip() != "AGENTS.md"]
+    parts, left, used = [], [], len(head)
+    for rel in ["AGENTS.md"] + touched:
+        path = Path(cwd) / rel
+        if not path.is_file():
+            continue
+        part = f"\n## File {rel}\n\n```\n{path.read_text(encoding='utf-8', errors='replace')}\n```\n"
+        if used + len(part) > budget:
+            left.append(rel)
+            continue
+        parts.append(part)
+        used += len(part)
+    if left:
+        parts.append("\n## Left out of this bundle\n\nToo large for the endpoint's context, so not here: "
+                     + ", ".join(f"`{x}`" for x in left) + ". Quote nothing from them.\n")
+    return head + "".join(parts), left
+
+
+def _retry_after(value):
+    """Seconds to wait from a Retry-After header, in seconds or as an HTTP date; one second when absent."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError):
+            seconds = 1.0
+    return max(0.0, min(seconds, RETRY_AFTER_MAX_S))
+
+
+def _post(spec, prompt, timeout_s):
+    """(status, reply JSON or None, why): one POST, retried once on a rate limit or a 5xx, after the
+    Retry-After the endpoint names."""
+    url = spec["base_url"].rstrip("/") + "/chat/completions"
+    body = json.dumps({"model": spec["model"], "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ[spec['key_env']]}"}
+    for attempt in (1, 2):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=timeout_s) as r:
+                return r.status, json.loads(r.read().decode("utf-8")), None
+        except urllib.error.HTTPError as ex:
+            why = f"HTTP {ex.code} from {url}: {ex.read()[:300].decode('utf-8', errors='replace')}"
+            if attempt == 2 or not (ex.code == 429 or ex.code >= 500):
+                return ex.code, None, why
+            time.sleep(_retry_after(ex.headers.get("Retry-After")))
+        except (urllib.error.URLError, OSError, ValueError) as ex:
+            return None, None, f"{url}: {ex}"
+
+
+def report_of(reply):
+    """The JSON object in a reply: its fenced block when it has one, else the outermost braces; None when neither parses."""
+    reply = reply or ""
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", reply, re.S)
+    text = m.group(1) if m else reply[reply.find("{"):reply.rfind("}") + 1]
+    try:
+        found = json.loads(text)
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def launch_api(name, spec, role, brief_path, cwd, out_dir, timeout_s, env):
+    """Hand an API runtime its bundle and write the report its reply carries, the envelope filled by the
+    harness, which knows the tip it bundled; every finding is marked `bundle_only`. The key is read from
+    the environment and written nowhere."""
+    from hb.runner.schemas import SEAT_SCHEMAS
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    so, se = out_dir / "stdout.txt", out_dir / "stderr.txt"
+    t0 = time.time()
+    result = {"rc": None, "cmd": ["POST", spec["base_url"]], "stdout": str(so), "stderr": str(se), "usage": None,
+              "context_tokens": None, "reset_hint": None, "usage_resets_at": None, "usage_limit": None, "why": None}
+    try:
+        prompt, left = bundle(Path(brief_path).read_text(encoding="utf-8"), cwd, env.get("HB_BASE_SHA") or "HEAD",
+                              spec["context_tokens"])
+    except BundleTooBig as ex:
+        se.write_text(str(ex), encoding="utf-8")
+        return dict(result, exit_class="crashed", seconds=0.0, why=str(ex))
+    (out_dir / "bundle.md").write_text(prompt, encoding="utf-8")
+    status, data, why = _post(spec, prompt, timeout_s)
+    so.write_text(json.dumps(data, ensure_ascii=False) if data else "", encoding="utf-8")
+    se.write_text(why or "", encoding="utf-8")
+    seconds = round(time.time() - t0, 1)
+    if data is None:
+        return dict(result, rc=status, seconds=seconds, why=why, exit_class="rate-limited" if status == 429 else "crashed")
+    try:
+        reply = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        reply = ""
+    report = report_of(reply)
+    if report is not None:
+        _, head, _ = run(["git", "-C", str(cwd), "rev-parse", "HEAD"], timeout=30)
+        report.update(schema=SEAT_SCHEMAS.get(role), issue=env.get("HB_ISSUE"), run_id=env.get("HB_RUN_ID"),
+                      attempt=int(env.get("HB_ATTEMPT") or 1), seat=role, base_sha=env.get("HB_BASE_SHA"),
+                      head_sha=head, attested_tip=head)
+        for f in report.get("findings") or []:
+            if isinstance(f, dict):
+                f["bundle_only"] = True
+        (out_dir / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
+    u = data.get("usage") or {}
+    return dict(result, rc=status, seconds=seconds, exit_class="ok", left_out=left,
+                why=None if report is not None else "the reply carried no JSON report",
+                usage={"input_tokens": u.get("prompt_tokens"), "output_tokens": u.get("completion_tokens")} if u else None)

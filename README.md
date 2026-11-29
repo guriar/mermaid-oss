@@ -1,32 +1,36 @@
 # Mermaid
 
-Mermaid is a Claude Code plugin that takes a change request in one sentence, has one Claude
-session build it in a worktree and another review it, runs your tests, drives the change on a
-running copy of your app when you give it one, and opens a pull request that says what works, what
-is broken and what was never measured, in those words. Your project describes itself in one config
-file, `.claude/harness-config.json`: its test commands, its branches, and the optional script that
-starts your app. The engine carries no fact about any product.
+Mermaid is a Claude Code plugin for building a change with the session that understands it. The
+session works in a worktree, and the engine lends it one instrument at a time: a second Claude seat
+that reviews the diff against the ask, your tests, an audit seat that drives the change on a running
+copy of your app when you give it one, and a pull request that says what works, what is broken and
+what was never measured, in those words. Your project describes itself in one config file,
+`.claude/harness-config.json`: its test commands, its branches, and the optional script that starts
+your app. The engine carries no fact about any product.
 
-This public cut ships `/hotfix` (one small change), `/sweep` (several at once), `/factory` (work whose shape
-you do not know yet), `/demo` (what shipped, on film) and `/docket` (what agents raised). The rest of the method (the
-design sitting, the slice pipeline, the wave, the promotion ceremony) is described below so the
-shape is clear, and is not in this repository. The full method runs daily on a private product;
-this repository is the engine and one complete lane of it, cut so the engine can be read and run
-on its own.
+This public cut ships `/factory` (an ask of any size), `/demo` (what shipped, on film) and `/docket`
+(what agents raised). The rest of the method (the design sitting and the promotion ceremony) is
+described below so the shape is clear, and is not in this repository.
 
-## What a hotfix run does
+## What a factory run does
 
 ```
-/hotfix "the heading reads Hello twice"
+/factory "the heading reads Hello twice"
    │
-   ├─ worktree       a branch off the landing branch, in its own folder
-   ├─ venue          the product brought up through its own commands (optional: a venue is declared, never assumed)
-   ├─ build          one model seat, the whole ask, the repo and the tools; it plans its own work
-   ├─ gates          the product's own checks, each quoted as its TRUE_EXIT line
-   ├─ review         a second seat reads the diff against the ask; reds go back to the builder
-   ├─ audit          a blind seat drives the change the way a user would, when the venue offers a screen
-   └─ PR             the record: what works, what is broken, what was never measured, in those words
+   ├─ worktree   hb worktree open: a branch off the landing branch in its own folder, and the product
+   │             brought up through its own commands (optional: a venue is declared, never assumed)
+   ├─ the work   the session reads, changes and commits, walking what it touches on the venue
+   ├─ review     hb review --here: a reviewer seat reads the diff against the ask; the session fixes
+   ├─ gates      hb run-gate: any of the product's checks, each quoted as its TRUE_EXIT line
+   ├─ audit      hb audit --here: a seat drives the change the way a user would, when the venue offers a screen
+   ├─ PR         hb land: the record, what works, what is broken, what was never measured
+   ├─ wait       hb wait: blocks until CI concludes, the owner merges or the film is made, then names the next verb
+   └─ closeout   hb closeout: after the merge, the run's own worktree, branch and venues go
 ```
+
+Every reader of a run takes it from one account: the landing, the PR body, `hb where` and the live map
+(`hb page`, started by a run's first open) show the same stage, the same open findings and the same
+next verb. The map shows every open run on the machine and what its session is touching.
 
 Four rules hold the whole thing up:
 
@@ -36,30 +40,28 @@ Four rules hold the whole thing up:
 - **The engine knows nothing about the product.** Everything product-shaped is a command string
   or a value in `.claude/harness-config.json` (`docs/config.md`). A missing key is a refusal
   naming the key.
-- **A run keeps the engine it started on.** The run freezes its own code at launch, so a plugin
-  update under a run in flight changes nothing.
-- **The loop stops on facts, not on a reviewer running out of words.** Merge readiness is five
-  facts computed from receipts: the goal met with nothing P1 open, every gate green at the tip,
-  every measured row green, nothing waiting on the owner, the record published. A fix round opens
-  only for a false fact; a finding below P1 after the goal is met rides the record for the owner.
-  The heavy gates run once when the loop is quiet and again only at a moved PR tip.
+- **CI measures the tip.** Where the product's CI keeps its check passes (`ci.checks`), the landing
+  opens the PR and books CI's results at its tip, after running the product's whole local suite at
+  that tip and refusing to push on a red. Without either, those gates read UNMEASURED by name.
+- **Merge readiness is facts, not a reviewer running out of words.** Five facts computed from
+  receipts: the goal met with nothing P1 open, every gate green at the tip, every measured row
+  green, nothing waiting on the owner, the record published. A finding only the owner can answer
+  prints in the PR and holds any merge the config grants.
+- **A run owns what it made.** The closeout removes its own worktree, branch and venues and nothing
+  another run made.
 
 ## The method, in one paragraph each
 
-**The design sitting** turns a braindump into a signed contract: a problem statement, a pattern
-recon of what the code already does, a grill, screens designed on the live product and frozen as
-crops, and a contract file of rules with cases, states and proofs (eyes, model, test) that a
-machine checks before anything is filed. **A slice** is one claim in one territory, built
-unattended against that contract: the builder reads the issue whole, every item ends as WORKS,
-BROKEN or UNMEASURED, and a blind audit drives every case. **A wave** builds independent slices
-in parallel, merges each onto a wave branch as it ends, and measures the composed branch once.
-**Promotion** is owner-only and every automated lane to production is hook-walled. **The
-docket** is where agents file what they found as causes, with a desired state and a lane, and
-the owner rules. **The factory** is the harness's instruments as steps a session walks on an ask
-of any size with no contract: a worktree (`hb worktree open`), the work, a review of the diff
-against the ask (`hb review --here`), the gates, an audit on the venue when there is a screen
-(`hb audit --here`), and the landing (`hb land`), each a verb with a receipt, the owner's word as
-"done". The beats call the same verbs, so a review is one thing however it was asked for.
+**The design sitting** gets the owner's rulings before a build, in four steps: the problem and
+what the code does today, every ruling recommended and ruled on in one batch, screens designed on the
+live product and frozen as pictures when a screen changes, and a card the owner says yes to. It hands
+the factory one bundle: a contract file of rules with cases, states and proofs (eyes, model, test)
+and the pictures it cites. **The factory** takes that bundle when there is one: the open carries it
+into the worktree so it rides the run's own PR, the list opens with one line per case, the audit
+walks each eyes case through its door and the battery grades each model case, and the landing books
+one ledger row per case. **Promotion** is
+owner-only and every automated lane to production is hook-walled. **The docket** is where agents
+file what they found as causes, with a desired state and a lane, and the owner rules.
 
 ## Runtimes
 
@@ -79,8 +81,8 @@ shell is the other, and takes the same verbs.
 Python 3.11 or newer as `python` on your PATH, git, the GitHub CLI `gh` signed in, and Claude Code.
 The engine is the standard library only; there is nothing to pip install. Driving the app in a
 browser (the audit and the demo) needs Node with `npx` so Playwright can run. The seats run Claude
-Opus by default and cost tokens; the seat table in the config picks the model per role. The session
-page's installer is Windows-only; elsewhere you start `hb page` yourself.
+Opus by default and cost tokens; the seat table in the config picks the model per role. A run's
+first open starts the live map; keeping it up across logins (`hb page --install`) is Windows-only.
 
 ## Install
 
@@ -90,27 +92,26 @@ claude plugin install mermaid@mermaid-oss
 ```
 
 Then, in a product with a `.claude/harness-config.json` (start from
-`templates/harness-config.template.json`), type `/hotfix "<the ask>" --shadow`. Shadow runs every
-stage and pushes nothing. The example under `examples/hello-web` is a product you can run it on
-in five minutes: one page, one API, the standard library, a venue script that declares `ui` and
+`templates/harness-config.template.json`), type `/factory "<the ask>"`; `hb land --shadow` writes
+the record and pushes nothing. The example under `examples/hello-web` is a product you can run it
+on in five minutes: one page, one API, the standard library, a venue script that declares `ui` and
 `states`.
 
 ## Layout
 
 ```
-commands/     the doors as slash commands (hotfix, sweep, docket, demo, factory)
+commands/     the doors as slash commands (factory, docket, demo)
 engine/hb/    the engine, seven foundations: beats, runner, contract, venue, gates, record, rig
-roles/        one page per seat: builder, reviewer, discovery, audit
-templates/    what a product starts from: AGENTS.md, harness-config.json, the hotfix issue
+roles/        one page per seat: reviewer, audit
+templates/    what a product starts from: AGENTS.md, harness-config.json, the sitting topic
 drills/       the engine's own tests, one folder per foundation; python engine/hb.py rig drill --here
-docs/         config.md (every key), VENUE.md, the checks and battery contracts
+docs/         config.md (every key), VENUE.md, the battery contract
 examples/     hello-web
 ```
 
 `python engine/hb.py rig structure` checks the seven folders and the one-way imports.
 `python engine/hb.py rig words` refuses a product's word in the engine, read from the product's
-`product/words.json`. Both run in CI on every
-push, with every drill.
+`product/words.json`. Both run in CI on every push, with every drill.
 
 ## License
 

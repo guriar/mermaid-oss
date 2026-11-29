@@ -1,7 +1,7 @@
 {
   "name": "mermaid",
-  "version": "0.2.0",
-  "description": "Mermaid: the operator. Structured product development run by an engine: a supervised hotfix lane, an unattended slice pipeline, a wave driver, a docket of causes, a promotion ceremony; installed as a plugin, the product keeps only its config, its AGENTS.md and its records.",
+  "version": "0.11.0",
+  "description": "Mermaid: the factory. One session builds in a worktree with its own venue, and the engine lends it a reviewer, run-gate, a blind audit, the landing, one way to wait and the closeout; a live map shows every open run and the inside of its session; a docket of causes and a promotion ceremony beside it. Installed as a plugin, the product keeps only its config, its AGENTS.md and its records.",
   "author": {
     "name": "guriar"
   },

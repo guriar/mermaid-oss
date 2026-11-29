@@ -11,6 +11,7 @@ checks by asking the API.
     python tools/venue.py list
     python tools/venue.py state build|check|undo <state> --name <venue>
     python tools/venue.py version --name <venue>
+    python tools/venue.py coverage reset|read --name <venue>
 """
 import argparse
 import json
@@ -59,7 +60,7 @@ def get(origin, path):
 
 
 def cmd_capabilities(_a):
-    say(["ui", "states"])
+    say(["ui", "states", "coverage"])
 
 
 def cmd_up(a):
@@ -71,7 +72,8 @@ def cmd_up(a):
     state_dir = VENUES / a.name / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     log = open(VENUES / f"{a.name}.log", "ab")
-    p = subprocess.Popen([sys.executable, str(worktree / "app" / "server.py"), "--port", str(port), "--state-dir", str(state_dir)],
+    measured = [sys.executable, str(ROOT / "tools" / "measured.py"), str(worktree), str(VENUES / a.name / "coverage.json")]
+    p = subprocess.Popen(measured + [str(worktree / "app" / "server.py"), "--port", str(port), "--state-dir", str(state_dir)],
                          cwd=str(worktree), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     origin = f"http://127.0.0.1:{port}"
@@ -158,6 +160,24 @@ def cmd_version(a):
     say(get(rec["origin"], "/version"))
 
 
+# what the measurement captures: code it runs and files it reads, and the paths that never reach the server
+SEES = ["app/*", "web/*", "tests/*", "docs/*", "*.md"]
+
+
+def cmd_coverage(a):
+    cov = VENUES / a.name / "coverage.json"
+    if a.verb == "reset":
+        flag = cov.with_name(cov.name + ".reset")
+        flag.write_text("", encoding="utf-8")
+        for _ in range(50):
+            if not flag.exists():
+                say({"reset": a.name})
+            time.sleep(0.1)
+        say({"error": f"venue {a.name} did not take the reset"}, 1)
+    time.sleep(0.5)  # the server writes its set every 0.2 s
+    say({"files": json.loads(cov.read_text(encoding="utf-8")) if cov.exists() else [], "sees": SEES})
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -166,6 +186,7 @@ def main():
     s = sub.add_parser("down"); s.add_argument("--name", required=True); s.add_argument("--keep", action="store_true"); s.set_defaults(fn=cmd_down)
     sub.add_parser("list").set_defaults(fn=cmd_list)
     s = sub.add_parser("state"); s.add_argument("verb", choices=["build", "check", "undo"]); s.add_argument("state"); s.add_argument("--name", required=True); s.set_defaults(fn=cmd_state)
+    s = sub.add_parser("coverage"); s.add_argument("verb", choices=["reset", "read"]); s.add_argument("--name", required=True); s.set_defaults(fn=cmd_coverage)
     s = sub.add_parser("version"); s.add_argument("--name", required=True); s.set_defaults(fn=cmd_version)
     a = p.parse_args()
     a.fn(a)
