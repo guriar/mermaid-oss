@@ -68,6 +68,64 @@ def cmd_ci_watch(a):
         time.sleep(min(poll_s, max(1, remaining)))
 
 
+PENDING = "pending"  # a row's `ci` state when the gate check has not concluded at the tip
+
+
+def _gate_runs(c, tip):
+    """(the gate check's name, every check run at `tip`, the gate's own runs oldest first)."""
+    gate = ((c or {}).get("ci") or {}).get("gate_check")
+    rc, o, _ = gh(["api", f"repos/{c['repo']}/commits/{tip}/check-runs?per_page=100"], timeout=60)
+    try:
+        runs = json.loads(o).get("check_runs") or [] if rc == 0 and o.strip() else []
+    except ValueError:
+        runs = []
+    return gate, runs, sorted((r for r in runs if r.get("name") == gate), key=lambda r: r.get("id") or 0)
+
+
+def concluded(c, tip):
+    """Whether the product's gate check has concluded at `tip`. A read for `hb wait`: it books nothing."""
+    gates = _gate_runs(c, tip)[2]
+    return bool(gates) and gates[-1].get("status") == "completed"
+
+
+def book(j, c, tip):
+    """The PR's CI results at `tip` as the landing's gate rows, read once and never waited on: CI is the one
+    measurement of the merge set. Until the product's gate check
+    (`ci.gate_check`) concludes, one UNMEASURED row says so and a later `hb land` reads it again. Once it
+    concludes, every job of that run that ran is booked: success is green, failure red, a cancelled job
+    UNMEASURED; a job CI skipped (its inputs unchanged, or a stored pass standing for it) books nothing, and
+    a gate skipped reads UNMEASURED. Journaled as the tip's `pr-tip`; reading writes nothing to the branch."""
+    gate, runs, gates = _gate_runs(c, tip)
+    if not gates or gates[-1].get("status") != "completed":
+        rows = [{"name": gate, "cmd": ["ci", gate], "true_exit": None, "red_ids": [], "ci": PENDING,
+                 "unmeasured": f"CI: {gate} has not concluded at {tip[:9]}; `hb land` again reads it"}]
+        j.append("pr-tip", tip=tip, heavy=[{"name": gate, "true_exit": None, "unmeasured": rows[0]["unmeasured"]}],
+                 parity=[], booked=PENDING)
+        return rows
+    suite = (gates[-1].get("check_suite") or {}).get("id")
+    latest = {}
+    for r in sorted(runs, key=lambda r: r.get("id") or 0):
+        if (r.get("check_suite") or {}).get("id") == suite:
+            latest[r["name"]] = r
+    rows = []
+    for name, r in latest.items():
+        concl = r.get("conclusion")
+        if name == gate and concl == "skipped":
+            rows.append({"name": name, "cmd": ["ci", r.get("html_url") or ""], "red_ids": [], "true_exit": None,
+                         "unmeasured": f"CI: {gate} was skipped at {tip[:9]}"})
+            continue
+        if concl in ("skipped", "neutral", None):
+            continue
+        row = {"name": name, "cmd": ["ci", r.get("html_url") or ""], "red_ids": [], "ci": r.get("html_url"),
+               "true_exit": 0 if concl == "success" else (None if concl == "cancelled" else 1)}
+        if concl == "cancelled":
+            row["unmeasured"] = f"CI: {name} was cancelled at {tip[:9]}"
+        rows.append(row)
+    j.append("pr-tip", tip=tip, booked="ci", parity=[],
+             heavy=[{"name": r["name"], "true_exit": r["true_exit"], "unmeasured": r.get("unmeasured")} for r in rows])
+    return rows
+
+
 def _served_sha(url):
     """(sha, why): what the deployed tier says it serves at `deploy.version_url`."""
     try:

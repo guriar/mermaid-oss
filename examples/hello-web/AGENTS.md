@@ -1,10 +1,10 @@
 # hello-web agent workflow
 
 hello-web is one page and one API on the Python standard library. This file is what an agent
-reads first. The harness is the mermaid plugin; its doors are `/hotfix` for one small change
-with the owner present, `/sweep` for several at once, `/factory` for an ask of any size the
-session works itself, `/docket` for what agents raised, and `/demo` for what shipped. Run `/hotfix "<the ask>" --shadow` to see a run that pushes
-nothing and opens no PR.
+reads first. The harness is the mermaid plugin; its doors are `/factory` for an ask of any size
+the session works itself, `/docket` for what agents raised, and `/demo` for what shipped. Run
+`/factory "<the ask>"` and land with `hb land --shadow` to see a run that pushes nothing and
+opens no PR.
 
 ## How this product is reached
 The venue is `tools/venue.py`: it starts `app/server.py` on a free port, builds the three

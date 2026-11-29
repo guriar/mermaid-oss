@@ -2,9 +2,8 @@
 """Drill for the gates' config seams: every product fact a gate needs is read from the
 product's config, and an absent key means the engine adds nothing. The preflight adjusts,
 notes or refuses a gate; silence is a pass only for a configured tool; a product signature
-names a red's cause and a busy lease; a gate's outcome line is its product line; CI's scripts
-are read by the configured prefixes; every-tip, fans_out and isolate shape a round; a venue
-without `database` leases nothing; the size tripwire skips the configured globs. Run:
+names a red's cause; a gate's outcome line is its product line; the size tripwire skips the
+configured globs; a tree kill takes the child and its workers. Run:
 
     python drills/gates/gates.py
 """
@@ -22,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "engine"))
 sys.path.insert(0, str(ROOT / "drills"))
 from fixture.common import FAIL, PASS, check, make_repo, sh  # noqa: E402
-from hb.gates import ciparity, gates, gating, verdict  # noqa: E402
+from hb.gates import gates, verdict  # noqa: E402
 
 PREFLIGHT = """import json, sys
 ask = json.loads(sys.stdin.read())
@@ -90,6 +89,10 @@ def drill_silence_is_a_pass_only_for_a_configured_tool(repo):
     _config(repo, silent_ok_tools=["python"])
     code, _, art = _run_gate(["python", "-c", "pass"])
     check("silent: a configured tool's silence is its pass", code == 0 and "SILENT=true" in art, art[:200])
+    _config(repo, silent_ok_tools=["tsc"])
+    check("silent: a tool launched through npx is named by the tool, not the launcher",
+          gates._is_silent_ok(["C:/Program Files/nodejs/npx.CMD", "tsc", "--noEmit"])
+          and not gates._is_silent_ok(["npx", "vitest", "run"]), "npx tsc read as npx")
 
 
 def _artifact(repo, name, text):
@@ -104,90 +107,19 @@ def drill_signatures_come_from_config(repo):
     v = verdict.classify(crash)
     check("signatures: with none configured, a red with a result is the product's", v["outcome"] == "BROKEN"
           and v["cause_class"] == "product", str(v))
-    _config(repo, signatures=[{"pattern": r"^\[gw\d+\] node down", "cause": "worker-crash", "recovery": "room"},
-                              {"pattern": "database system is starting up|accessed by other users", "cause": "db-busy",
-                               "recovery": "lease"}])
+    _config(repo, signatures=[{"pattern": r"^\[gw\d+\] node down", "cause": "worker-crash", "recovery": "room"}])
     v = verdict.classify(crash)
     check("signatures: a configured pattern names the cause and its recovery",
           v["signature"] == "worker-crash" and v["cause_class"] == "environment" and v["recovery"] == verdict.ROOM, str(v))
     named = _artifact(repo, "named", "FAILED tests/test_node_down.py::test_gw0_node_down - assert 1\n1 failed")
     check("signatures: a test named for the fault is not the fault (the product anchors its pattern)",
           verdict.classify(named)["outcome"] == "BROKEN", str(verdict.classify(named)))
-    check("signatures: a lease refusal a lease signature names is busy, another is not",
-          verdict.lease_busy("the database system is starting up") and not verdict.lease_busy("the migrations failed"))
     memory = _artifact(repo, "memory", "E   MemoryError")
     check("signatures: the host's room stays the engine's own", verdict.classify(memory)["signature"] == "memory")
     cut = _artifact(repo, "cut", "collecting ... 40%")
     check("outcome: a gate whose outcome line is missing never measured",
           verdict.classify(dict(cut, outcome=r"\d+ (passed|failed)"))["outcome"] == "UNMEASURED"
           and verdict.classify(cut)["outcome"] == "BROKEN")
-
-
-WORKFLOW = """on:
-  pull_request:
-jobs:
-  lint:
-    steps:
-      - name: Words
-        run: python tools/lint/words.py
-      - name: Styles
-        run: npm run lint:css
-"""
-
-
-def drill_ci_scripts_by_configured_prefix(repo):
-    wf = repo / ".github" / "workflows"
-    wf.mkdir(parents=True, exist_ok=True)
-    (wf / "ci.yml").write_text(WORKFLOW, encoding="utf-8")
-    check("ci-parity: no prefix configured, no step is read", ciparity.derive(repo, "dev")["gates"] == [])
-    got = sorted(g["name"] for g in ciparity.derive(repo, "dev", ciparity.prefixes({"ci": {"script_prefixes": ["tools/", "npm run"]}}))["gates"])
-    check("ci-parity: a path prefix and a command head each name their script",
-          got == ["ci: lint:css", "ci: tools/lint/words.py"], str(got))
-
-
-def drill_a_round_is_shaped_by_the_gate_keys(repo):
-    from hb.record.journal import Journal
-    from hb.runner import hbcall
-    c = {"state_dir": ".context/harness", "gates": {"commands": [{"name": "unit", "cmd": "python -m unit {workers}", "at": "every-tip", "fans_out": True,
-                                 "isolate": "python -m unit --only {id}"}]}}
-    listed = gating.default_gates([], c)
-    check("every-tip: the gate is heavy, its string command an argv",
-          listed[0].get("heavy") is True and listed[0]["cmd"] == ["python", "-m", "unit", "{workers}"], str(listed))
-    check("isolate: each red id is its own argument",
-          gating.isolate_argv("python -m unit --only {id}", ["a::x", "b::y"]) == ["python", "-m", "unit", "--only", "a::x", "b::y"])
-    calls = []
-    answers = iter(["unit red\nRED_NODEID=a::x\nTRUE_EXIT=1\n", "alone green\nTRUE_EXIT=0\n"])
-
-    def fake_hb(args, cwd, timeout=1800, env=None):
-        calls.append((args[args.index("--") + 1:], dict(env or {})))
-        return 0, {}, next(answers)
-    saved = hbcall.hb
-    hbcall.hb = fake_hb
-    here = os.getcwd()
-    os.chdir(str(repo))
-    try:
-        j = Journal("drill-gate-keys", c={"state_dir": str(repo / ".context" / "harness")})
-        rows = gating.measure(j, str(repo), "drill", "base", [], c, "gates-full", heavy=True,
-                              only=gating.default_gates([], c))
-    finally:
-        hbcall.hb = saved
-        os.chdir(here)
-    first = calls[0][0] if calls else []
-    check("fans_out: the admitted worker count fills {workers}", first[-1].isdigit(), str(first))
-    check("fans_out: the gate's name reaches run-gate", calls and calls[0][1].get(gates.GATE_NAME_ENV) == "unit", str(calls[:1]))
-    check("isolate: a red that passes alone is order-dependent, never green, through the isolate command",
-          len(calls) == 2 and calls[1][0] == ["python", "-m", "unit", "--only", "a::x"]
-          and str(rows[0].get("unmeasured")).startswith("order-dependent"), str((calls, rows)))
-
-
-def drill_no_database_capability_leases_nothing(repo):
-    here = os.getcwd()
-    os.chdir(str(repo))
-    try:
-        got = gating.test_db(str(repo), "lease", "drill")
-    finally:
-        os.chdir(here)
-    check("database: a product with no venue is not offered a lease", got == {"why": "not offered: database"}, str(got))
 
 
 def drill_size_hold_skips_the_configured_globs(repo):
@@ -211,9 +143,22 @@ def drill_size_hold_skips_the_configured_globs(repo):
     check("size hold: a configured glob is skipped", skipped["hold"] is False and skipped["largest_file"] is None, str(skipped))
 
 
+def _artifact_of(text):
+    return Path(next((l.split("=", 1)[1] for l in text.splitlines() if l.startswith("GATE_OUTPUT=")), "")).as_posix()
+
+
+def drill_a_runs_gates_live_under_the_run(repo):
+    _config(repo)
+    _, text, _ = _run_gate(["python", "-c", "print(1)"])
+    check("gates: outside a run the transcript keeps the shared folder", "/evidence/drill/gates/" in _artifact_of(text), _artifact_of(text))
+    sh(["git", "-C", str(repo), "checkout", "-q", "-b", "here/drill-run"])
+    _, text, _ = _run_gate(["python", "-c", "print(1)"])
+    check("gates: inside a run's worktree the transcript is under that run, where its closeout prunes it",
+          "/runs/here-drill-run/evidence/gates/drill/" in _artifact_of(text), _artifact_of(text))
+
+
 DRILLS = [drill_preflight, drill_silence_is_a_pass_only_for_a_configured_tool, drill_signatures_come_from_config,
-          drill_ci_scripts_by_configured_prefix, drill_a_round_is_shaped_by_the_gate_keys,
-          drill_no_database_capability_leases_nothing, drill_size_hold_skips_the_configured_globs]
+          drill_size_hold_skips_the_configured_globs, drill_a_runs_gates_live_under_the_run]
 
 
 def main():

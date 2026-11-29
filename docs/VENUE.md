@@ -1,12 +1,13 @@
 # The venue
 
-A venue is the stand-in a slice drives on. A slice is finished only after a full drive of
-every item on one. Nothing else counts as a drive: not a shared dev tier, not a browser tab
-another session can reach, not a database somebody else seeded.
+A venue is the running product a run drives on, its own. Nothing else counts as a drive: not a
+shared dev tier, not a browser tab another session can reach, not a database somebody else seeded.
 
-`hb venue up|down|list|sweep|seats`. The verb owns identity and lifecycle only. Everything
+`hb venue up|down|list|sweep`. The verb owns identity and lifecycle only. Everything
 the venue stands on is built by the product's own commands under `venue` in the config
-(`docs/config.md`); the verb runs them and records what each one answered.
+(`docs/config.md`); the verb runs them and records what each one answered. A command's script
+spelled under the canon checkout is read inside the run's worktree when the worktree carries it,
+so a run uses its own fix to a door before it lands; otherwise the configured path runs.
 
 ## Who builds one
 
@@ -34,8 +35,9 @@ without one.
 - A tenant provisioned by slug, and the slug is the venue id (the receipt's `tenant_id`).
 - A session for that tenant's user, from `venue.sign_in`, written beside the venue and never
   into the record, so a record can be pasted into a report.
-- The model is the mock unless `--real-llm`. The record says which, and a receipt claiming
-  model judgment is UNMEASURED unless it says `real`.
+- The product's real model unless `--stand-in`, which a screen check that needs no model may ask
+  for. The record says which, and a receipt claiming model judgment is UNMEASURED unless it says
+  `real`. A standing venue on the other model is never handed back for the ask.
 
 The legs run in dependency order: ports before anything binds, the tenant after the service
 it is created through, the session after the user the tenant mints. A leg that cannot run on this host is recorded `unmeasured` with its
@@ -51,9 +53,8 @@ reason and the venue comes back `incomplete` with a non-zero exit, never quietly
 
 ## `list`
 
-Every venue on the host: id, owner, age, ports, model, and pid
-liveness measured from the host's process table. When that table cannot be read, liveness
-reads UNMEASURED, never dead.
+Every venue on the host, from its record: id, issue, attempt, owner, state, age, origin, served
+sha, name and model.
 
 ## `sweep`
 

@@ -4,7 +4,7 @@ import functools
 import json
 from pathlib import Path
 
-from hb.rig.common import branch_setting, canon, cfg, die, gh, out, _P, _pr_state_for_head, run, state_dir, _unlink_reparse_points
+from hb.rig.common import branch_setting, canon, cfg, die, gh, out, _P, _pr_state_for_head, run, _unlink_reparse_points
 
 
 def protected_branches(c):
@@ -44,23 +44,17 @@ def cmd_branch_gc(a):
     for ln in (o or "").splitlines():
         if ln.startswith("branch "):
             wt_branches.add(ln.split(" ", 1)[1].strip().removeprefix("refs/heads/"))
-    # a LIVE wave's branch is never a candidate, whatever the graph says. A wave branch sat
-    # at the landing branch's exact tip before its launch (a fresh wave carries no commits),
-    # so the ancestor test read it as merged and a wave-close deleted it local, remote and worktree.
-    live_wave_branches = {f"{branch_setting(c, 'integration_prefix')}{w}" for w in _live_waves(c)}
-    # A studio a filed contract names is where its slices start; a substrate's closeout
-    # once swept a studio branch and the wave behind it could not launch.
+    # A studio a filed contract names is where its factory run starts; a closeout once swept a
+    # studio branch and the run behind it could not start.
     contract_studios = _studios_contracts_name(default)
-    rc, o, _ = run(["git", "for-each-ref", "--format=%(refname:short)|%(objectname)",
+    # the full ref name: git shortens refs/remotes/origin/HEAD to `origin`, which read as a branch to delete
+    rc, o, _ = run(["git", "for-each-ref", "--format=%(refname)|%(objectname)",
                     "refs/remotes/origin"], timeout=60)
     remote_del, remote_keep = [], {}
     for ln in (o or "").splitlines():
         name, _, sha = ln.partition("|")
-        short = name.removeprefix("origin/")
+        short = name.removeprefix("refs/remotes/origin/")
         if short in protected or short == "HEAD":
-            continue
-        if short in live_wave_branches:
-            remote_keep[short] = "LIVE wave (its run is working); never gc'd"
             continue
         if short in contract_studios:
             remote_keep[short] = "a filed contract starts from this studio; never gc'd"
@@ -87,9 +81,6 @@ def cmd_branch_gc(a):
             continue
         if name in wt_branches:
             local_keep[name] = "checked out in a worktree"
-            continue
-        if name in live_wave_branches:
-            local_keep[name] = "LIVE wave (its run is working); never gc'd"
             continue
         if name in contract_studios:
             local_keep[name] = "a filed contract starts from this studio; never gc'd"
@@ -118,13 +109,14 @@ def cmd_branch_gc(a):
              "local_kept_reasons": dict(sorted(local_keep.items())[:20]),
              "note": "re-run with --apply to delete; deletion uses git push --delete "
                      "(the git-guard hook does not gate deletions of non-protected refs)"})
-    deleted_r = deleted_l = errs = 0
+    deleted_r = deleted_l = 0
+    push_errors = []
     for chunk in [remote_del[i:i + 20] for i in range(0, len(remote_del), 20)]:
         rc, _, e = run(["git", "push", "origin", "--delete"] + chunk, timeout=300)
         if rc == 0:
             deleted_r += len(chunk)
         else:
-            errs += 1
+            push_errors.append(f"remote delete of {len(chunk)} branches refused: {(e or '').strip()[-200:]}")
     forced = 0
     refused = []
     for name, force in local_del:
@@ -138,13 +130,13 @@ def cmd_branch_gc(a):
             refused.append(f"{name}: {(e or '').strip()[:120]}")
     out({"mode": "applied", "remote_deleted": deleted_r, "local_deleted": deleted_l,
          "local_force_deleted": forced, "merged_pr_heads": merged_why,
-         "push_errors": errs, "remote_kept": len(remote_keep), "local_kept": len(local_keep),
-         "errors": refused + ([f"{errs} remote delete(s) refused"] if errs else [])})
+         "push_errors": len(push_errors), "remote_kept": len(remote_keep), "local_kept": len(local_keep),
+         "errors": refused + push_errors})
 
 
 def _studios_contracts_name(default):
     """Every studio branch a contract manifest on origin/<default> names (``studio.branch``).
-    ponytail: keeps a studio as long as any manifest names it; prune by hand once its waves land."""
+    ponytail: keeps a studio as long as any manifest names it; prune by hand once its runs land."""
     rc, o, _ = run(["git", "ls-tree", "--name-only", f"origin/{default}", _P("manifest_dir").rstrip("/") + "/"], timeout=30)
     studios = set()
     for path in (o or "").splitlines():
@@ -158,22 +150,6 @@ def _studios_contracts_name(default):
         if branch:
             studios.add(branch)
     return studios
-
-
-def _live_waves(c):
-    """The waves a run is still working on, read from each run's own phase view: a wave branch
-    sitting at the landing branch's tip before its first commit is not landed while its run is live."""
-    from hb.record.journal import FINAL
-    live = set()
-    runs = state_dir(c) / "runs"
-    for pp in runs.glob("*/phase.json") if runs.exists() else []:
-        try:
-            ph = json.loads(pp.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if ph.get("beat") == "wave" and ph.get("ref") and ph.get("phase") not in FINAL:
-            live.add(str(ph["ref"]))
-    return live
 
 
 @functools.lru_cache(maxsize=1)
@@ -195,8 +171,8 @@ _HEAD_PROBE_CAP = 60
 def _merged_pr_heads(c, limit=1000):
     """Head branch names of MERGED PRs, in ONE gh call (v9.2 X).
 
-    Squash landing makes ancestry structurally blind: a slice branch squashed
-    into a wave branch is an ancestor of nothing, so `merge-base --is-ancestor`
+    Squash landing makes ancestry structurally blind: a branch squashed into
+    the landing branch is an ancestor of nothing, so `merge-base --is-ancestor`
     keeps it forever. Returns (set, why). gh failure yields an EMPTY set with an
     UNMEASURED why - never read as "nothing is merged".
     """
@@ -225,8 +201,7 @@ def cmd_worktree_gc(a):
     """Sweep worktrees whose branch is fully merged into origin/<default>, or whose PR merged.
 
     DRY-RUN by default, prints candidates and keep-reasons; --apply removes.
-    Never touches: the primary checkout, the current working directory, a live wave's
-    worktree, and any DIRTY tree (unattributed edits are a hard-stop class, never a deletion).
+    Never touches: the primary checkout, the current working directory, and any DIRTY tree (unattributed edits are a hard-stop class, never a deletion).
     """
     c = cfg()
     root = canon().resolve()
@@ -247,8 +222,6 @@ def cmd_worktree_gc(a):
             entries.append(cur)
             cur = {}
     default = "origin/" + branch_setting(c, "landing")
-    # a live wave's worktree is protected
-    protected = {f"{branch_setting(c, 'integration_prefix')}{w_}" for w_ in _live_waves(c)}
     # v9.2 X: ancestry is squash-blind. A branch whose PR is MERGED has landed
     # whatever the graph says, so the PR state is a SECOND merged-signal here.
     merged_heads, merged_why = _merged_pr_heads(c)
@@ -272,8 +245,6 @@ def cmd_worktree_gc(a):
             keep.append({**w, "why": "current working directory"})
         elif not p.exists():
             candidates.append({**w, "why": "path gone, prune record"})
-        elif br in protected:
-            keep.append({**w, "why": f"a live wave's run works on {br}"})
         else:
             rc2, o2, _ = run(["git", "-C", str(p), "status", "--porcelain"], timeout=90)
             lines = [ln for ln in o2.splitlines() if ln.strip()]
@@ -291,12 +262,12 @@ def cmd_worktree_gc(a):
                 why_tail = (f"{lw}, force-remove" if lw
                             else f"{br or 'detached'} merged/no branch, force-remove")
                 candidates.append({**w, "why": f"untracked-scratch only ({len(lines)} paths), {why_tail}",
-                                   "wave_landed": bool(lw)})
+                                   "pr_merged": bool(lw)})
             elif br is None:
                 candidates.append({**w, "why": "clean detached HEAD"})
             elif _landed_why(br):
                 candidates.append({**w, "why": f"clean, {_landed_why(br)}",
-                                   "wave_landed": True})
+                                   "pr_merged": True})
             else:
                 rc3, _, _ = run(["git", "merge-base", "--is-ancestor", br, default], timeout=60)
                 if rc3 == 0:
@@ -323,7 +294,7 @@ def cmd_worktree_gc(a):
                 continue
             removed.append(cand["path"])
             br = cand.get("branch")
-            if br and cand.get("wave_landed"):
+            if br and cand.get("pr_merged"):
                 # -D is safe HERE only: its PR merged per gh, so the content is on the default
                 # branch even where a squash leaves ancestry blind (-d would refuse).
                 run(["git", "branch", "-D", br], timeout=30)
@@ -342,7 +313,7 @@ def cmd_tidy(a):
     """What a finished run leaves behind, swept in one call: stand-ins nobody owns (and
     the QA login each seeded), worktrees whose branch landed, and landed branches, local and
     remote. Dry-run unless --apply; each part is its own verb and keeps its own guards (a
-    dirty tree and a live wave are never touched). The answer names
+    dirty tree is never touched). The answer names
     what each part could not remove, so a closeout never reads clean when it is not."""
     import subprocess
     import sys

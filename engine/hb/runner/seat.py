@@ -8,10 +8,9 @@ the tree's HEAD. The verdicts the runner acts on:
   invalid-report  the seat returned but the report is missing, unparseable, or
                   fails its schema; the problems are named
   rate-limited    the CLI said so; wait for the reset before another attempt
-  stalled         no activity for the role's stall window; relaunched from progress
-  context         a builder's running context crossed the ceiling (adapters.context_ceiling);
+  stalled         no activity for the role's stall window
+  context         a driving seat's running context crossed the ceiling (adapters.context_ceiling);
                   it is relaunched on its own progress file
-  cut             the conductor's control file cut it; relaunched, not counted
   timeout         the fuse cut it
   crashed         non-zero exit with no report
   missing         the runtime is not on this host
@@ -23,7 +22,6 @@ from hb.rig.common import report_text
 from hb.runner import adapters
 from hb.rig import gitops
 from hb.runner.schemas import check_report
-
 
 
 def run_seat(role, brief_path, out_path, cwd, run_id, attempt, runtime=None, model=None,
@@ -41,10 +39,10 @@ def run_seat(role, brief_path, out_path, cwd, run_id, attempt, runtime=None, mod
     effort = adapters.seat_effort(role)
     launch = adapters.launch(name, role, brief_path, cwd, out_path.parent, model=model,
                              timeout_s=timeout_s, env=env, effort=effort, tools=tools,
-                             context_ceiling=adapters.context_ceiling() if role in ("build", "verify") else None)
+                             context_ceiling=adapters.context_ceiling() if role == "verify" else None)
     res = {"runtime": name, "model": model, "effort": effort, "launch": launch, "report": None,
            "problems": []}
-    if launch["exit_class"] in ("rate-limited", "timeout", "missing", "stalled", "cut", "context"):
+    if launch["exit_class"] in ("rate-limited", "timeout", "missing", "stalled", "context"):
         res["result"] = launch["exit_class"]
         return res
     if not out_path.exists():

@@ -90,7 +90,7 @@ def run_drills(src: Path, only=None):
 
     def one(rel):
         p = Path(src) / rel
-        # a timeout catches a hung drill, not a slow one: the wave drill ran 39 minutes green on a loaded host
+        # a timeout catches a hung drill, not a slow one: a long drill once ran 39 minutes green on a loaded host
         try:
             r = subprocess.run([sys.executable, str(p)], cwd=str(src), capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=3600,

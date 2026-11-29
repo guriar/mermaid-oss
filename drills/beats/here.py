@@ -3,7 +3,8 @@
 for a review of its own diff against its own ask, with no contract. Pins: the worktree receipt and
 its idempotence (MO-44), the review receipt's honesty line and findings (MO-45), and that the
 verbs journal into one run per worktree (MO-49), and that the run's one list closes at the landing:
-every final step closed, none a bare UNMEASURED, every opening step gone saying why (H8)."""
+a step nothing measured reads UNMEASURED and refuses nothing, none closes on a bare UNMEASURED, and every
+opening step gone says why (H8)."""
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 
-from fixture.common import HB, PASS, FAIL, ROOT, check, journal, last_json, make_repo, stub_venue  # noqa: E402
+from fixture.common import HB, PASS, FAIL, ROOT, check, journal, last_json, make_repo, with_ci, stub_venue  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -31,7 +32,7 @@ def hb(cwd, *args, env=None):
 
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="hb-here-drill-"))
-    repo = make_repo(tmp)
+    repo = with_ci(make_repo(tmp))
 
     print("drill H1 - worktree open: a worktree off the landing branch, once")
     rc, d = hb(repo, "worktree", "open", "Breaks Double Count")
@@ -115,6 +116,19 @@ def main():
           and any(e.get("kind") == "op" and str(e.get("key", "")).startswith("venue-down-audit") for e in evs),
           str(sorted({e.get("key") for e in evs if e.get("kind") == "op"})))
 
+    print("drill H4b - worktree open stands the build's own venue, and the landing takes it down")
+    rc, sh = hb(repo, "worktree", "open", "Sees The Venue", env={"HB_VENUE_STUB": "1"})
+    check("open: the receipt's venue names the venue that stands for the build",
+          rc == 0 and (sh.get("venue") or {}).get("venue") and (sh.get("venue") or {}).get("offered") is True, str(sh.get("venue"))[:300])
+    venue_evs = journal(repo, sh.get("run_id") or "")
+    check("open: the build venue went up in the worktree's journal",
+          any(e.get("kind") == "op" and e.get("key") == "venue-up-build" and e.get("state") == "complete" for e in venue_evs),
+          str(sorted({e.get("key") for e in venue_evs if e.get("kind") == "op"})))
+    rc, again = hb(repo, "worktree", "open", "Sees The Venue", env={"HB_VENUE_STUB": "1"})
+    check("open: a second open finds the same standing venue", rc == 0 and (again.get("venue") or {}).get("venue") == sh["venue"]["venue"], str(again.get("venue"))[:200])
+    rc, ns = hb(repo, "worktree", "open", "No Venue Please", "--no-venue", env={"HB_VENUE_STUB": "1"})
+    check("open --no-venue: no venue stands", rc == 0 and ns.get("venue") is None, str(ns)[:200])
+
     print("drill H5 - land --shadow: the record and the PR body from the receipts, through the one lander")
     rc, ld = hb(wt, "land", "--shadow", env={"FAKE_SCRIPT": str(sp), "HB_GH_STUB": str(ROOT / "drills" / "fixture" / "gh_stub.py")})
     run_dir = repo / ".context" / "harness" / "runs" / (d.get("run_id") or "x")
@@ -145,18 +159,20 @@ def main():
     rc, nb = hb(repo, "worktree", "open", "no-steps", "--brief", str(tmp / "fake-script.json"))
     check("open: a list with no step is refused, naming the shape of one", rc == 2 and "`1. <the step>`" in str(nb.get("why")), str(nb)[:200])
     (bwt / "docs" / "steps.md").write_text("instrumented\n", encoding="utf-8")
+    (bwt / "CHANGELOG.md").write_text("# Changelog\n\n## Unreleased: Older\n\n- An older line.\n", encoding="utf-8")
     gb = ["git", "-C", str(bwt), "-c", "user.email=d@d", "-c", "user.name=d"]
-    subprocess.run(gb + ["add", "docs/steps.md"], capture_output=True)
-    subprocess.run(gb + ["commit", "-qm", "step one", "--", "docs/steps.md"], capture_output=True)
+    subprocess.run(gb + ["add", "docs/steps.md", "CHANGELOG.md"], capture_output=True)
+    subprocess.run(gb + ["commit", "-qm", "step one", "--", "docs/steps.md", "CHANGELOG.md"], capture_output=True)
+    changelog_before = (bwt / "CHANGELOG.md").read_bytes()
     receipt = tmp / "suite.log"
     receipt.write_text("TRUE_EXIT=0\n", encoding="utf-8")
     empty = tmp / "empty.log"
     empty.write_text("", encoding="utf-8")
     land_env = {"FAKE_SCRIPT": str(sp), "HB_GH_STUB": str(ROOT / "drills" / "fixture" / "gh_stub.py")}
     rc, ld = hb(bwt, "land", "--item", "B1", "WORKS", str(receipt), env=land_env)
-    check("land: refused while a step has no state, naming each one open",
-          rc == 2 and ld.get("verdict") == "refused" and ld.get("gaps") == ["step B2 has no state", "step B3 has no state"],
-          str(ld)[:300])
+    check("land: a step nothing measured reads UNMEASURED and refuses nothing",
+          rc == 0 and ld.get("verdict") != "refused" and ld.get("gaps") == []
+          and ld.get("receipts") == {"WORKS": 1, "BROKEN": 0, "DIVERGED": 0, "UNMEASURED": 2}, str(ld)[:300])
     rc, ld = hb(bwt, "land", "--item", "B2", "UNMEASURED", "not done", env=land_env)
     check("land: a bare UNMEASURED does not close a step", rc == 2 and "bare UNMEASURED" in str(ld.get("refused")), str(ld)[:300])
     rc, ld = hb(bwt, "land", "--item", "B2", "UNMEASURED", "not done; ", env=land_env)
@@ -169,14 +185,15 @@ def main():
                 env=land_env)
     brun = repo / ".context" / "harness" / "runs" / (b.get("run_id") or "x") / "evidence"
     brecord = (brun / "record.md").read_text(encoding="utf-8") if (brun / "record.md").exists() else ""
-    check("land --shadow: the record is written with the open step named, and B1's close was kept",
-          rc == 0 and ld.get("gaps") == ["step B3 has no state"] and "GAP: no state given" in brecord, str(ld)[:300] + brecord[:300])
+    check("land --shadow: the record names the step nothing measured, and B1's close was kept",
+          rc == 0 and ld.get("gaps") == [] and "nothing measured this step" in brecord
+          and (ld.get("receipts") or {}).get("WORKS") == 1, str(ld)[:300] + brecord[:300])
 
     print("drill H8b - the session edits the list as it learns: an added step closes, a dropped or reworded one says why")
     steps.write_text("1. Instrument the grader.\n2. Move the shared fixtures.\n3. Write the lore.\n", encoding="utf-8")
     rc, ld = hb(bwt, "land", env=land_env)
-    check("land: a step added mid-run must close, and an opening step gone with no `dropped:` line refuses",
-          rc == 2 and ld.get("gaps") == ["step B3 has no state", "opening step B3 gone with no `dropped:` line naming it: Retire the battery."],
+    check("land: an opening step gone with no `dropped:` line refuses, and a step added mid-run is no gap",
+          rc == 2 and ld.get("gaps") == ["opening step B3 gone with no `dropped:` line naming it: Retire the battery."],
           str(ld)[:300])
     rc, ld = hb(bwt, "land", "--item", "B3", "WORKS", str(receipt), env=land_env)
     check("land: with the added step closed, the opening step gone with no reason still refuses",
@@ -194,16 +211,26 @@ def main():
     with steps.open("a", encoding="utf-8") as f:
         f.write("dropped: B2; reworded as step 2\n")
     rc, ld = hb(bwt, "land", env=land_env)
+    nobody = (brun / "pr-body.md").read_text(encoding="utf-8") if (brun / "pr-body.md").exists() else ""
+    check("land: with every step closed, a landing with no changelog line lands, and its PR body has no Changelog block",
+          rc == 0 and ld.get("verdict") != "refused" and "## Changelog" not in nobody, str(ld)[:300])
+    rc, ld = hb(bwt, "land", "--changelog", "Breaks are counted once in the cost.", "--changelog", "The grader says why.",
+                "--changelog", "Breaks are counted once in the cost.", env=land_env)
+    subjects = subprocess.run(gb + ["log", "-3", "--format=%s"], capture_output=True, text=True).stdout
+    check("land: the landing leaves the product's changelog byte for byte and commits nothing to it",
+          (bwt / "CHANGELOG.md").read_bytes() == changelog_before and "changelog:" not in subjects, subjects)
     bbody = (brun / "pr-body.md").read_text(encoding="utf-8") if (brun / "pr-body.md").exists() else ""
+    check("land: the PR body carries the lines under the one Changelog heading, each once",
+          "## Changelog\n\n- Breaks are counted once in the cost.\n- The grader says why.\n\n" in bbody, bbody[:900])
     check("land: every final step closed and each opening step gone named with why, it lands with nothing open",
           rc == 0 and ld.get("gaps") == [] and ld.get("receipts") == {"WORKS": 2, "BROKEN": 0, "DIVERGED": 0, "UNMEASURED": 1},
           str(ld)[:400])
     check("land: the PR body prints the final list with each state and proof, and the dropped steps with their reasons",
           "## The list" in bbody
-          and re.search(r"\| B1 \| Instrument the grader\. \| WORKS \| \[receipts/B1-suite\.log\]"
+          and re.search(r"\| B1 \| Instrument the grader\. \| WORKS \|  \| \[receipts/B1-suite\.log\]"
                         r"\(https://github\.com/drill/drill/blob/[0-9a-f]{40}/evidence/here-three-steps/receipts/B1-suite\.log\) \|", bbody)
-          and f"| B2 | Move every shared fixture. | UNMEASURED | disposition: {long_why} |" in bbody
-          and f"| B3 | {long_step} | WORKS | [receipts/B3-suite.log](" in bbody
+          and f"| B2 | Move every shared fixture. | UNMEASURED |  | disposition: {long_why} |" in bbody
+          and f"| B3 | {long_step} | WORKS |  | [receipts/B3-suite.log](" in bbody
           and "- dropped: Retire the battery.; the battery moves to its own run" in bbody
           and "- dropped: B2; reworded as step 2" in bbody, bbody[:1200])
     check("land: each receipt is copied into the record, so a reader of the PR can open it",
@@ -211,12 +238,42 @@ def main():
           and (brun / "receipts" / "B3-suite.log").is_file(), str(sorted(p.name for p in (brun / "receipts").glob("*"))))
     check("land: the record says the list was supplied", ld.get("contract", "").startswith("the run's list was supplied"),
           ld.get("contract"))
+    check("land: the first changelog line is the PR's headline", bbody.lstrip().startswith("Breaks are counted once in the cost."),
+          bbody[:120])
+    rc, ld = hb(bwt, "land", "--changelog", "Breaks are counted once in the cost.", "--changelog", "The grader says why it is red.",
+                env=land_env)
+    bbody = (brun / "pr-body.md").read_text(encoding="utf-8") if (brun / "pr-body.md").exists() else ""
+    check("land: a reworded changelog line replaces the old wording in the PR body's block, and the file stays untouched",
+          rc == 0 and "## Changelog\n\n- Breaks are counted once in the cost.\n- The grader says why it is red.\n\n" in bbody
+          and "- The grader says why.\n" not in bbody and (bwt / "CHANGELOG.md").read_bytes() == changelog_before, bbody[:900])
+
+    print("drill H9 - with no contract the audit's rows close the list's steps they measured, on the words they read")
+    brief2 = tmp / "BRIEF2.md"
+    brief2.write_text("1. The count shows once.\n2. The battery moves.\n", encoding="utf-8")
+    rc, c9 = hb(repo, "worktree", "open", "audit-closes", "--brief", str(brief2))
+    cwt, row = Path(c9.get("worktree") or ""), script["verify"]["report"]["items"][0]
+    script["verify"] = {"mode": "ok", "report": {"items": [dict(row, item="B1"), dict(row, item="B2", state="UNMEASURED",
+                                                                                         substate="not-driven")]}}
+    sp.write_text(json.dumps(script), encoding="utf-8")
+    rc, au = hb(cwt, "audit", "--here", "the count shows once", "--runtime", "fake", "--rate-limit-wait-min", "0",
+                env={"FAKE_SCRIPT": str(sp), "HB_VENUE_STUB": "1"})
+    check("audit: the list's steps walk as one group, each row with its own receipt and the words it read",
+          rc == 0 and [(r.get("item"), r.get("text")) for r in au.get("rows") or []] == [("B1", "The count shows once."), ("B2", "The battery moves.")]
+          and all(Path(r.get("receipt_path") or "").is_file() for r in au["rows"]), str(au)[:400])
+    rc, ld = hb(cwt, "land", "--shadow", env=land_env)
+    check("land: the audit's WORKS row closes its step; its UNMEASURED row books the step UNMEASURED",
+          rc == 0 and ld.get("gaps") == [] and ld.get("receipts") == {"WORKS": 1, "BROKEN": 0, "DIVERGED": 0, "UNMEASURED": 1},
+          str(ld)[:300])
+    Path(c9["list"]).write_text("1. The count shows twice.\n2. The battery moves.\n\ndropped: B1; reworded\n", encoding="utf-8")
+    rc, ld = hb(cwt, "land", "--shadow", env=land_env)
+    check("land: a reworded step is not closed by the row the audit read on its old words",
+          rc == 0 and (ld.get("receipts") or {}).get("WORKS") == 0, str(ld)[:300])
 
     print("drill H7 - the git guard owns here/: a landed here/ branch is the harness's litter to sweep")
     guard = ROOT / "hooks" / "git_guard.py"
 
-    def ask(cmd):
-        payload = {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(repo)}
+    def ask(cmd, tool="Bash"):
+        payload = {"tool_name": tool, "tool_input": {"command": cmd}, "cwd": str(repo)}
         p = subprocess.run([sys.executable, str(guard)], input=json.dumps(payload), capture_output=True, text=True,
                            cwd=str(repo), env={**os.environ, "CLAUDE_PROJECT_DIR": str(repo)})
         return p.returncode
@@ -224,6 +281,10 @@ def main():
           ask("git branch -D here/breaks-double-count") == 0, "refused")
     check("guard: `git push origin --delete here/<slug>` passes", ask("git push origin --delete here/breaks-double-count") == 0, "refused")
     check("guard: hotfix/ stays protected", ask("git branch -D hotfix/x") == 2, "allowed")
+    check("guard: the same walls stand through PowerShell, after a Set-Location with backslashes",
+          ask("git push origin dev", "PowerShell") == 2 and ask("git reset --hard", "PowerShell") == 2
+          and ask(f"Set-Location {repo}; git push origin HEAD:dev", "PowerShell") == 2
+          and ask("git status", "PowerShell") == 0, "a wall did not stand")
     check("guard: a redirection after the branch is not read as a second branch",
           ask("git push origin --delete here/breaks-double-count 2>&1 | tail -1") == 0, "refused")
     outside = tmp / "no-harness-repo"

@@ -2,7 +2,7 @@
 """PreToolUse hook: destructive-git guard and the landing wall.
 
 Reads the hook JSON on stdin. Exit 0 = allow, exit 2 = block (stderr = reason).
-Only inspects Bash tool calls. Two walls:
+Inspects the shell tools, Bash and PowerShell. Two walls:
 
   1. Destructive git anywhere in the command: push --force/-f/--force-with-lease,
      reset --hard, clean -f*, branch -D / --delete --force, and ref DELETION by
@@ -14,8 +14,8 @@ Only inspects Bash tool calls. Two walls:
      (`_DELETABLE_BRANCH_RE`: slice/ build/ fix/ verify/ design/ review/ here/
      _land- worktree-agent- claude/) and is not the current branch. Those refs are
      litter the harness itself creates by the hundred, and a guard that refuses
-     the cleanup is a guard that gets routed around. `wave/`, `dev`, `main`,
-     `docs/`, `hotfix/` and `harness/` stay protected, deletion included; force
+     the cleanup is a guard that gets routed around. `dev`, `main`, `docs/`,
+     `hotfix/`, `harness/` and every other ref stay protected, deletion included; force
      PUSH (rewriting a ref) is untouched by this and stays blocked everywhere.
   2. The landing wall: a push targeting `dev`, `main` or `master` is refused from any
      process. The harness lands through PRs and merges by gh; prod promotes via the
@@ -25,7 +25,7 @@ Only inspects Bash tool calls. Two walls:
      base=main, and `gh pr merge` of a main-based PR are ALL blocked unless a
      fresh promotion marker (.context/harness/promotion-armed.json, <90 min)
      exists. Only the owner-invoked promotion door writes that marker,
-     after an explicit in-chat confirm. Waves and slices can never promote.
+     after an explicit in-chat confirm. No run can promote.
 
 The DESTRUCTIVE gate and the landing wall have no fail-open: if we can see the pattern,
 we block.
@@ -44,8 +44,8 @@ def _tokens(cmd):
     """Quote-aware tokens with shell separators as tokens OF THEIR OWN.
 
     Plain `shlex.split` leaves a separator GLUED to
-    the token before it, so `git push origin wave/records-refound; echo
-    TRUE_EXIT=$?` tokenized the branch as `wave/records-refound;`, no live claim
+    the token before it, so `git push origin here/records-refound; echo
+    TRUE_EXIT=$?` tokenized the branch as `here/records-refound;`, no live claim
     has that slug, and the hook refused a legitimate landing push. That collides
     head-on with the gate rule that MANDATES appending `; echo TRUE_EXIT=$?` to every
     gate command, so the two rules made each other unusable.
@@ -146,7 +146,7 @@ def _deletable(names, cwd):
     """(ok, offenders) - may this command delete EVERY ref it names?
 
     All-or-nothing on purpose: one protected name in a list makes the whole
-    command a refusal, so a `wave/x` cannot ride along behind three slice refs.
+    command a refusal, so a `dev` cannot ride along behind three here/ refs.
     """
     cur = _current_branch(cwd)
     bad = [n for n in names
@@ -177,7 +177,7 @@ def _promotion_armed():
 
 def _gh_pr_base(selector, cwd, repo=None):
     """Resolve a PR's base branch via gh. None on any failure (fail-open:
-    a gh outage must not brick the wave's routine dev-based merges)."""
+    a gh outage must not brick routine dev-based merges)."""
     argv = ["gh", "pr", "view"] + ([selector] if selector else []) + \
            (["--repo", repo] if repo else []) + ["--json", "baseRefName", "-q", ".baseRefName"]
     try:
@@ -192,7 +192,7 @@ def _gh_pr_base(selector, cwd, repo=None):
 _PROMO_MSG = ("git-guard: the PR lane to main is owner-only (promotion wall). "
               "Promotion happens ONLY through the owner-invoked "
               "promotion door, which arms a short-lived marker after an "
-              "explicit confirm. Nothing a wave or slice does may target main.")
+              "explicit confirm. Nothing a run does may target main.")
 
 
 def _repo_slug(path):
@@ -318,14 +318,23 @@ def _under_a_harness(cwd):
         d = parent
 
 
+# a wall on one shell is no wall: every tool that runs a command line is read
+SHELL_TOOLS = ("Bash", "PowerShell")
+CD = ("cd", "chdir", "pushd", "sl", "set-location", "push-location")
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
     except Exception:
         sys.exit(0)
-    if payload.get("tool_name") != "Bash":
+    tool = payload.get("tool_name")
+    if tool not in SHELL_TOOLS:
         sys.exit(0)
     cmd = (payload.get("tool_input") or {}).get("command") or ""
+    if tool == "PowerShell":
+        # PowerShell escapes with a backtick, so a backslash is only ever a path separator there
+        cmd = cmd.replace("\\", "/")
     if "git" not in cmd and not re.search(r"\bgh\b", cmd):
         sys.exit(0)
     cwd = payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or ""
@@ -334,7 +343,7 @@ def main():
 
     cur_dir = cwd
     for toks in _segments(cmd):
-        if toks and toks[0] == "cd" and len(toks) > 1:
+        if toks and toks[0].lower() in CD and len(toks) > 1:
             d = toks[1]
             cur_dir = d if os.path.isabs(d) else os.path.join(cur_dir or ".", d)
             continue
@@ -351,7 +360,7 @@ def main():
             seg_dir = _resolve_dir(toks, cur_dir)
             # v9.2 W - ref DELETION by push is its own gate, decided before the
             # landing/claim gates below: a delete is not a landing, and the claim
-            # a wave holds licenses pushing TO its branch, never removing it.
+            # a run holds licenses pushing TO its branch, never removing it.
             positionals = [x for x in args if not x.startswith("-")]
             delete_mode = ("--delete" in args or "-d" in args
                            or any(x.startswith(":") for x in positionals[1:]))
@@ -366,8 +375,8 @@ def main():
                            "design/ review/ here/ _land- worktree-agent- claude/), and "
                            "never the current branch. Refused for: "
                            + (", ".join(offenders) or "(no branch named)")
-                           + ". wave/, dev, main, docs/, hotfix/ and harness/ are "
-                             "protected refs; delete one by hand if you truly mean it.")
+                           + ". dev, main, docs/, hotfix/, harness/ and every other ref are "
+                             "protected; delete one by hand if you truly mean it.")
                 continue  # allowed deletion: the landing gates do not apply
             if not _is_this_repo(seg_dir):
                 continue  # a sibling repo: its branch names mean nothing here
@@ -376,15 +385,6 @@ def main():
             if walled:
                 _block(f"git-guard: no push to {walled[0]} from any process. The harness lands "
                        "through a PR and gh merges it; prod promotes via the owner's dev->main PR.")
-
-        elif sub in ("commit", "merge", "cherry-pick", "revert", "rebase") and not os.environ.get("HB_SEAT_ROLE"):
-            # the runner is the sole integrator of a wave branch; a seat it sat carries HB_SEAT_ROLE
-            seg_dir = _resolve_dir(toks, cur_dir)
-            cur = _current_branch(seg_dir)
-            if cur.startswith("wave/") and _is_this_repo(seg_dir):
-                _block(f"git-guard: no hand commit on {cur}; the runner is the sole integrator of a wave branch. "
-                       f"Hand it a brief: hb run wave {cur[len('wave/'):]} --resume <run id> --brief \"<what to build>\"; "
-                       "it enters as a build seat at the next loop boundary, and the next read reviews it.")
 
         elif sub == "reset" and "--hard" in args:
             _block("git-guard: `git reset --hard` is blocked everywhere in the harness.")

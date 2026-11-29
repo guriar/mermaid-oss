@@ -10,14 +10,8 @@ from pathlib import Path
 from hb.rig.common import _docket_load, _docket_path, _locked_rmw, atomic_write, die, now_iso, out
 
 
-#
-# canon() resolves via --git-common-dir, so even from a linked worktree these
-# ops hit the host's review memory under the config's state_dir: a worktree's copy is a
-# read-only cache that the next provisioning overwrites.
-
-
 def _locked_write(p: Path, m: dict):
-    """Lock-file + atomic write for the mutable JSON ledgers (review-memory, docket).
+    """Lock-file + atomic write for the docket's JSON.
     OS-agnostic O_EXCL lockfile; a crashed writer's orphan lock is removed by hand."""
     p.parent.mkdir(parents=True, exist_ok=True)
     lock = p.with_suffix(".lock")
@@ -41,7 +35,7 @@ def _locked_write(p: Path, m: dict):
 
 # ── docket (v6.2 R1: THE owner queue) ──────────────────────────────────
 #
-# One host-level ledger for every owner-facing ask any wave or session produces.
+# One host-level ledger for every owner-facing ask any run or session produces.
 # Items exit ONLY by owner verdict (approved/parked/discarded/noted); `parked`
 # REQUIRES a revisit condition: a park without one is the old owed.jsonl graveyard.
 # canon() resolves via --git-common-dir, so every worktree hits the same file.
@@ -50,14 +44,11 @@ _DOCKET_TYPES = ("RULE", "REVIEW", "CALL", "LIVE", "PROPOSAL", "BATCH")
 _DOCKET_VERDICTS = ("approved", "parked", "discarded", "noted")
 # docket/v3 (owner-ruled 2026-09-03): every item is born with a CAUSE BLOCK and a LANE.
 # A symptom without a measured cause is not a docket item. The lane decides what the walk
-# files: hotfix = one issue per cause for /hotfix; slice = seven-section slice body for
-# /ship-slice; sitting = a topic for /design-sitting; ruling = owner-only (RULE, CALL).
-# v9.3 (owner-ruled 2026-09-05): a fifth lane, RIG. Harness and tooling causes sat in
-# the product lanes (a spawn-prep defect as hotfix/defect beside a card bug), so every
-# walk re-sorted them by hand and the fixes rode an ad hoc in-session train. A rig item
-# is walked FIRST after a wave closes, fixed in the session on the rig branch, batched on
-# one train, and never becomes a GitHub issue.
-_DOCKET_LANES = ("hotfix", "slice", "sitting", "ruling", "rig")
+# files: finding = one line on the product's one findings list, never an issue of its own; factory = an
+# issue a factory run takes; sitting = a topic for /design-sitting; ruling = owner-only (RULE, CALL);
+# rig = the harness or its tooling, walked first, fixed in the session in the harness's own repo,
+# never a GitHub issue. An entry filed under a lane this list no longer names still lists; retype moves it.
+_DOCKET_LANES = ("finding", "factory", "sitting", "ruling", "rig")
 _CAUSE_CLASSES = ("defect", "missing-invariant", "wrong-seam", "environment")
 _RULING_TYPES = ("RULE", "CALL")
 _FILE_LINE_RE = re.compile(r"[\w./\\-]+\.(?:py|tsx?|jsx?|mjs|cjs|md|ya?ml|json|css|txt|sql):\d+")
@@ -87,10 +78,9 @@ def _cause_block_lint(a):
                  "this line is wrong; missing-invariant = nothing forbade it; wrong-seam = "
                  "the logic lives in the wrong layer; environment = host or tooling.")
     if lane not in _DOCKET_LANES:
-        v.append(f"--lane must be one of {_DOCKET_LANES} (got {lane!r}): hotfix = one "
-                 "territory, no migration/dep/request-field/auth change, no mock needed; "
-                 "slice = known shape but fails a hotfix gate; sitting = taste or a new "
-                 "surface; ruling = owner-only judgment; rig = the harness or its tooling.")
+        v.append(f"--lane must be one of {_DOCKET_LANES} (got {lane!r}): finding = a cause "
+                 "for the product's one findings list; factory = an outcome a factory run takes; "
+                 "sitting = taste or a new surface; ruling = owner-only judgment; rig = the harness or its tooling.")
     return v
 
 
@@ -120,13 +110,13 @@ def cmd_docket(a):
             a.lane = "ruling"
         elif (getattr(a, "lane", None) or "") == "ruling":
             out({"error": f"lane 'ruling' is reserved for {_RULING_TYPES}; a {a.type} "
-                          "item is work and takes hotfix, slice, or sitting"}, 2)
+                          "item is work and takes finding, factory, or sitting"}, 2)
         cause_viol = _cause_block_lint(a)
         if cause_viol:
             out({"error": "docket/v3: cause block rejected: every item is born with "
                           "a measured cause, a desired state, a cause class, and a lane",
                  "violations": cause_viol}, 2)
-        # v9.3: ONE cause, one item. Two fx slices filed the same spawn-prep defect and
+        # v9.3: ONE cause, one item. Two fix runs filed the same spawn-prep defect and
         # the same absent guard file under two ids. A new cause that names a file:line
         # an OPEN item already names is refused with that id, unless --link names it
         # (then the new item records the link and files anyway, for a genuinely
@@ -151,7 +141,7 @@ def cmd_docket(a):
             dm["schema"] = "docket/v3"
             entry = {"id": eid, "type": a.type, "title": a.title, "plain": a.plain or "",
                      "body": a.body or "",
-                     "recommendation": a.rec or "", "wave": a.wave, "discovered_by": a.discovered_by,
+                     "recommendation": a.rec or "", "discovered_by": a.discovered_by,
                      "status": "open", "ts": now_iso()}
             entry["cause"] = (getattr(a, "cause", None) or "").strip()
             entry["desired"] = (getattr(a, "desired", None) or "").strip()
@@ -165,10 +155,6 @@ def cmd_docket(a):
                 entry["needs_ruling"] = True
             if getattr(a, "link", None):
                 entry["links"] = [a.link.strip()]
-            if a.legacy_id:
-                entry["legacy_id"] = a.legacy_id
-            if a.action_file:
-                entry["prepared_action_file"] = a.action_file
             dents.append(entry)
             return {"added": eid, "type": a.type, "open_by_type": _docket_counts(dents)}, 0
 
@@ -176,11 +162,9 @@ def cmd_docket(a):
         out(obj, code)
     if a.op == "list":
         lane_f = getattr(a, "lane", None)
-        sel = [e for e in ents if (not a.wave or e.get("wave") == a.wave)
-               and (not a.status or e.get("status") == a.status)
+        sel = [e for e in ents if (not a.status or e.get("status") == a.status)
                and (not lane_f or (e.get("lane") or ("ruling" if e.get("type") in _RULING_TYPES else "unlaned")) == lane_f)]
-        out({"entries": sel, "count": len(sel), "open_by_type": _docket_counts(
-            [e for e in ents if (not a.wave or e.get("wave") == a.wave)])})
+        out({"entries": sel, "count": len(sel), "open_by_type": _docket_counts(ents)})
     if a.op in ("verdict", "retype"):
         e = by_id.get(a.id or "")
         if not e:

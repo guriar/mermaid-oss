@@ -27,11 +27,9 @@ from hb.rig.common import cfg_or_empty
 
 WORKS, BROKEN, UNMEASURED = "WORKS", "BROKEN", "UNMEASURED"
 # the recovery condition of a fault that is the host's room, not the product's
-ROOM = "room from admission"
-# the recovery condition of a fault a fresh test database lease answers
-DB_ANSWERS = "the leased database answers"
+ROOM = "room on the host"
 # a product signature's `recovery` word, read into the condition the runner reruns after
-RECOVERY_WORDS = {"room": ROOM, "lease": DB_ANSWERS}
+RECOVERY_WORDS = {"room": ROOM}
 # the lines of an artifact a process wrote about how it ended; an exception line is one that
 # starts with the exception's type, so an assertion message or a test id never matches
 PROCESS_LINE = re.compile(r"^(?:Windows fatal exception.*"
@@ -73,10 +71,10 @@ SIGNATURES = (
     ("seat-crash", "environment", _says(r"^verifier-failed$"), "the seat sits again"),
     ("process-crash", "environment", _says(r"^Windows fatal exception"), ROOM),
     ("order-dependent", "environment", _says(r"^order-dependent:"), None),
-    # the CI boxes gave no result this round; the line names which of the five ways (hb.run.remote)
-    ("remote", "environment", _says(r"^remote gate: "), None),
 
     ("ci-only", "harness", _says(r"^ci-only$"), None),
+    ("no-ci", "harness", _says(r"^no CI: "), None),
+    ("no-suite", "harness", _says(r"^no local suite: "), None),
     ("no-result", "harness", _says(r"^no TRUE_EXIT line$"), None),
     ("no-battery", "door", _says(r"^no-battery$"), None),
     ("not-driven", "door", _says(r"^not-driven$"), None),
@@ -126,7 +124,7 @@ def text_of(row):
 
 def product_signatures(c=None):
     """The product's signatures from config `gates.signatures`, as engine rows: each
-    `{pattern, cause, recovery?}` is an environment fault; `recovery` is `room`, `lease`, any
+    `{pattern, cause, recovery?}` is an environment fault; `recovery` is `room`, any
     other condition the runner reruns once after, or absent (the row rides UNMEASURED)."""
     if c is None:
         try:
@@ -140,13 +138,6 @@ def product_signatures(c=None):
         rows.append((str(s["cause"]), "environment", _says(str(s["pattern"])),
                      RECOVERY_WORDS.get(recovery, recovery)))
     return rows
-
-
-def lease_busy(text, c=None):
-    """True when a lease's refusal is a product signature a fresh lease answers (a database
-    starting up, a template another clone holds): a busy venue to wait out, never a red."""
-    return any(recovery == DB_ANSWERS and match({}, str(text or ""))
-               for _name, _cls, match, recovery in product_signatures(c))
 
 
 def product_line(row):
@@ -196,7 +187,7 @@ def classify(row, after=None):
         return verdict(cause_class != "harness", UNMEASURED, cause_class, name)
     if not ran:
         # red with no product line and no named fault: a crash, recovered the same way
-        return verdict(False, UNMEASURED, "environment", "crash", "room from admission")
+        return verdict(False, UNMEASURED, "environment", "crash", ROOM)
     return verdict(True, BROKEN, "product", name)
 
 
@@ -206,13 +197,3 @@ def is_red(row):
     return v["outcome"] != WORKS and v["signature"] not in NOT_A_RED
 
 
-def is_fixable(row):
-    """A red a fix seat can turn green: valid and the product's."""
-    v = classify(row)
-    return v["valid"] and v["outcome"] == BROKEN
-
-
-def unmeasured_why(first, again):
-    """The one line an UNMEASURED gate carries to the PR after its bounded rerun."""
-    return (f"{first['signature']} ({first['cause_class']}): rerun once after {first['recovery']}, "
-            f"still {again['signature'] or 'no product line'}")

@@ -17,17 +17,32 @@ jobs:
         run: python engine/hb.py rig structure
       - name: no product word in the engine
         run: python engine/hb.py rig words
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      # read from the tree, so a drill added under drills/ runs here with no edit to this file;
+      # beats run one job per drill, so a host that dies mid-drill is named by the job
+      - id: list
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, pathlib
+          root = pathlib.Path("drills")
+          folders = sorted(d.name for d in root.iterdir() if d.is_dir() and d.name not in ("fixture", "beats", "__pycache__"))
+          beats = sorted(p.relative_to(root).as_posix() for p in (root / "beats").glob("*.py") if not p.name.startswith("_"))
+          print("matrix=" + json.dumps(folders + beats))
+          PY
   drills:
+    needs: list
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # beats and runner run one job per drill: two of theirs starve a hosted runner to death near
-        # the 46 minute mark, and a dead runner keeps no log, so the job name is the only witness
-        foundation: [contract, venue, gates, record, rig,
-                     beats/branch_gc.py, beats/discovery.py, beats/drive.py, beats/here.py, beats/hotfix.py, beats/loop.py,
-                     beats/slice.py, runner/review.py, runner/run.py]
+        foundation: ${{ fromJSON(needs.list.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:

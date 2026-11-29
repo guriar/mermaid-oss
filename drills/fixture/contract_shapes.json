@@ -1,0 +1,24 @@
+{
+ "schema": "contract/v2",
+ "paid_calls": 20,
+ "rulings": ["4 (grill notes): 'pay never reaches the model while the setting is off, and the setting ships off'",
+             "5 (grill notes): 'the model may name a price it read; that is not a wall'"],
+ "states": [],
+ "crops": [],
+ "rules": [
+  {"id": "R-W1", "rev": 1, "says": "The pay setting ships off on every deploy.", "wall": true, "proof": "test",
+   "states": ["all"], "crop": null,
+   "cases": [{"id": "W1-01", "by": "owner", "boundary": "wire", "when": "a fresh deploy is read",
+              "then": "the pay setting reads off"}]},
+  {"id": "R-W1b", "rev": 1, "says": "The owner turns the pay setting on only after its three conditions are met.",
+   "proof": "eyes", "states": ["all"], "crop": null,
+   "cases": [{"id": "W1b-01", "by": "owner", "boundary": "screen", "when": "the owner opens the pay setting",
+              "then": "it names the three conditions before it can be turned on"}]},
+  {"id": "R-N1", "rev": 1, "says": "The model names a price it read back to the user.", "proof": "model",
+   "states": ["all"], "crop": null, "battery": "prices", "golden_owed": ["price-01"], "pass_rate": "1/1",
+   "cases": [{"id": "N1-01", "by": "owner", "boundary": "wire", "when": "the user asks what a line cost",
+              "then": "the reply names the price the invoice shows"}]},
+  {"id": "R-C1", "rev": 1, "says": "A count the user gives waits for their OK.", "proof": "test",
+   "states": ["all"], "crop": null, "cases": []}
+ ]
+}

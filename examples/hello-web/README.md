@@ -11,8 +11,15 @@ python tools/venue.py state check greeting-empty --name demo
 python tools/venue.py down --name demo
 ```
 
-The harness works in git worktrees and lands PRs, so first copy this folder out of the plugin tree, run
-`git init`, commit, add a GitHub remote, and set `repo` in `.claude/harness-config.json` to it.
+What its venue offers the harness (`tools/venue.py capabilities`):
 
-To run a hotfix on it: install the mermaid plugin (the plugin's README), open this folder in
-Claude Code, and type `/hotfix "the heading should read Hello there" --shadow`.
+- `ui`, `states` and `coverage`: the audit drives the page, builds its states and carries unchanged groups.
+- No database, so `hb rehearse-migrations` reads `not offered: migrations`.
+
+The harness works in git worktrees and lands PRs, so first copy this folder out of the plugin tree, run
+`git init`, commit, add a GitHub remote, and set `repo` in `.claude/harness-config.json` to it. The CI
+workflow under `.github/workflows` posts the `CI Gate` check the landing books as the PR's gates; a
+product without one cannot land a PR.
+
+To run the factory on it: install the mermaid plugin (the plugin's README), open this folder in
+Claude Code, and type `/factory "the heading should read Hello there"`.

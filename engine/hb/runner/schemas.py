@@ -9,7 +9,6 @@ small and the refusals must name the field in plain words.
 
 
 SEAT_SCHEMAS = {
-    "build": "build-note/v1",
     "review": "review-findings/v3",
     "verify": "verify-report/v2",
 }
@@ -20,15 +19,10 @@ SEVERITIES = ("P0", "P1", "P2")
 VERIFY_STATES = ("WORKS", "BROKEN", "UNMEASURED")
 BROKEN_SUBSTATES = ("failed", "mismatch", "not-built", "infeasible")
 UNMEASURED_SUBSTATES = ("not-driven", "verifier-failed", "stack-failed", "before-capture")
-BUILD_STATUSES = ("built", "built-differently", "left-out", "blocked")
-# The stop list: a run stops for these and nothing else. A builder names one under
-# `needs_authority`; a reviewer's `nonwaivable` finding is one of them; a red row whose words
-# name one stops the run (verdict). Every other question the builder decides, and the PR shows
-# it under "decided for you". These five every product has; config `stops.extra` adds its own.
+# The stop list: a reviewer's `nonwaivable` finding names one of these, and the receipt holds it
+# for the owner; every other finding the session fixes. These five every product has; config
+# `stops.extra` adds its own.
 STOP_KINDS = ("money", "migration", "dependency", "contradiction", "auth")
-# `question` is the soft channel: the builder keeps going on its own reading and the
-# question rides the report and the PR under "Yours to rule"; it never stops a run.
-QUESTION = "question"
 
 
 def stop_kinds():
@@ -77,42 +71,6 @@ def check_envelope(report, seat, run_id, attempt, head_sha, base_sha=None):
     return problems
 
 
-def check_build(report):
-    p = []
-    items = _need(report, "items", p, "build-note", list) or []
-    for i, it in enumerate(items):
-        w = f"build-note items[{i}]"
-        if not isinstance(it, dict):
-            p.append(f"{w}: not an object"); continue
-        _need(it, "item", p, w, str)
-        st = _need(it, "status", p, w, str)
-        if st and st not in BUILD_STATUSES:
-            p.append(f"{w}: status `{st}` not in {BUILD_STATUSES}")
-        before = _need(it, "before", p, w, str)
-        if before is not None and not before.strip():
-            p.append(f"{w}: `before` is empty; the observed-before line is required")
-        if st and st != "built" and not (it.get("because") or "").strip():
-            p.append(f"{w}: status `{st}` needs a `because`")
-        if it.get("see") is not None and not isinstance(it.get("see"), str):
-            p.append(f"{w}: `see` must be a string: where in the product a verifier finds this item")
-    for k in ("decisions", "files", "needs_authority", "tests"):
-        _need(report, k, p, "build-note", list)
-    for k in ("for_user", "underneath"):
-        if report.get(k) is not None and not (isinstance(report[k], list) and all(isinstance(x, str) for x in report[k])):
-            p.append(f"build-note: `{k}` must be a list of sentences")
-    authority_kinds = stop_kinds() + (QUESTION,)
-    for i, na in enumerate(report.get("needs_authority") or []):
-        if not isinstance(na, dict) or na.get("kind") not in authority_kinds:
-            p.append(f"build-note needs_authority[{i}]: kind must be one of {authority_kinds}")
-    for i, f in enumerate(report.get("files") or []):
-        w = f"build-note files[{i}]"
-        if not isinstance(f, dict):
-            p.append(f"{w}: not an object"); continue
-        for k in ("path", "owns", "expensive", "deleted"):
-            _need(f, k, p, w, str)
-    return p
-
-
 def check_review(report):
     p = []
     if report.get("scope") is not None and not isinstance(report.get("scope"), str):
@@ -144,14 +102,7 @@ def check_review(report):
             p.append(f"{w}: status must be open or fixed")
         if not (f.get("title") or "").strip():
             p.append(f"{w}: `title` is empty; one plain sentence of what is wrong, for the owner")
-    for key in ("approved_checks", "accepted_golden"):
-        if report.get(key) is not None and not isinstance(report.get(key), list):
-            p.append(f"review-findings: `{key}` is a list")
     return p
-
-
-def _text(obj, key):
-    return isinstance(obj.get(key), str) and bool(obj[key].strip())
 
 
 def check_verify(report):
@@ -206,7 +157,6 @@ def check_verify(report):
 
 
 _BODY_CHECKS = {
-    "build": check_build,
     "review": check_review,
     "verify": check_verify,
 }
@@ -217,60 +167,4 @@ def check_report(report, seat, run_id, attempt, head_sha, base_sha=None):
     problems = check_envelope(report, seat, run_id, attempt, head_sha, base_sha)
     if problems:
         return problems
-    if seat == "build":
-        return check_build(report)
     return _BODY_CHECKS[seat](report)
-
-
-# ── check-row/v1: one case's row from `hb checks run` (hb.run.checks) ─────
-
-CHECK_ROW = "check-row/v1"
-CHECK_UNMEASURED = ("no-check", "unapproved", "after-compose", "no-runner", "no-result", "checks-runner")
-CHECK_ROW_KEYS = ("schema", "rule", "case", "boundary", "state", "substate", "line", "check", "observed", "identity")
-
-
-def check_check_row(row):
-    """Problems with one check row, as plain sentences. Empty means it holds."""
-    if not isinstance(row, dict):
-        return ["check-row: not an object"]
-    p = [f"check-row: missing `{k}`" for k in CHECK_ROW_KEYS if k not in row]
-    if p:
-        return p
-    where = f"check-row {row['case']}"
-    if row["schema"] != CHECK_ROW:
-        p.append(f"{where}: schema is `{row['schema']}`, not `{CHECK_ROW}`")
-    if row["state"] not in VERIFY_STATES:
-        p.append(f"{where}: state `{row['state']}` not in {VERIFY_STATES}")
-    if row["state"] == "BROKEN" and not str(row.get("line") or "").strip():
-        p.append(f"{where}: BROKEN needs the failing `line`")
-    if row["state"] == "UNMEASURED" and row["substate"] not in CHECK_UNMEASURED:
-        p.append(f"{where}: UNMEASURED substate `{row['substate']}` not in {CHECK_UNMEASURED}")
-    if not isinstance(row["identity"], dict):
-        p.append(f"{where}: `identity` is the tip, contract_hash, harness and venue")
-    return p
-
-
-# ── discovery-report/v1 (Q2) ─────────────────────────────────────────────────
-# Registered after the shared tables so this block stays one hunk of its own.
-SEAT_SCHEMAS["discovery"] = "discovery-report/v1"
-
-
-def check_discovery(report):
-    """A find is a user's sentence and what went wrong; an empty list is the verdict
-    "nothing new", never a missing one."""
-    p = []
-    _need(report, "served_sha", p, "discovery-report", str)
-    finds = _need(report, "finds", p, "discovery-report", list) or []
-    for i, f in enumerate(finds):
-        w = f"discovery-report finds[{i}]"
-        if not isinstance(f, dict):
-            p.append(f"{w}: not an object"); continue
-        for key in ("item", "said", "wrong"):
-            if not _text(f, key):
-                p.append(f"{w}: `{key}` is empty")
-        if f.get("capture") is not None and not isinstance(f.get("capture"), str):
-            p.append(f"{w}: `capture` must be a path or null")
-    return p
-
-
-_BODY_CHECKS["discovery"] = check_discovery

@@ -1,8 +1,7 @@
 """hb.run.record - the run's record, published immutable before the PR is written.
 
-Every item's verdict with the identity it was measured under, the cause objects of each
-fix pass, the rehearsal report, the rows whose loop ended by name, the pictures, the
-retired tests with their named replacement, the gate lines and every seat's report go up
+Every item's verdict, the pictures, the retired tests with their named replacement, the
+gate lines and every seat's report go up
 as one commit on `evidence/<run_id>` in the product repo, parented on the branch's previous
 publish and never force-pushed, so the branch is append-only. The PR links that commit's
 `record.md` by sha: what the owner reviewed never moves under the link. `record.json`
@@ -22,13 +21,11 @@ from hb.contract import battery
 from hb.record import firstscreen
 from hb.rig import gitops
 from hb.record import pictures
-from hb.record import success
 from hb.venue import adapter
-from hb.contract import policy
-from hb.record.prbody import _answers_lines, finding_line, goals_met, seen
+from hb.record.prbody import finding_line, gate_line, goals_met, note_sections, seen
 
-# films never go in git; the demo folder is the closeout's; the PR body links the record and is not in it
-NOT_IN_RECORD = re.compile(r"(^|/)demo/|\.(webm|mp4)$|^pr-body\.md$")
+# films never go in git; the demo folder is the closeout's; the PR body and its first screen follow the publish
+NOT_IN_RECORD = re.compile(r"(^|/)demo/|\.(webm|mp4)$|^pr-body\.md$|^first-screen\.json$")
 
 
 def branch_for(run_id):
@@ -59,14 +56,8 @@ def retired_tests(wt, base_sha, note):
     return rows
 
 
-def _identity(r):
-    i = r.get("identity") or {}
-    return ", ".join(f"{k} {str(i.get(k))[:9]}" for k in policy.IDENTITY_KEYS if i.get(k)) or "no identity"
-
-
-def markdown(contract, tip, run_id, gates, review, receipts, note, finish, preexisting=None, answers=None,
-             codex_fact=None, goals=None, slices=None, extra=None, pictures_rel=None, retired=None,
-             before=None, evidence=None, harness=None, allowance=None, stops=None):
+def markdown(contract, tip, run_id, gates, review, receipts, note, finish, preexisting=None,
+             goals=None, extra=None, pictures_rel=None, retired=None, evidence=None, harness=None, stops=None):
     """record.md, the run's one record: what is the owner's to rule, every item, each check,
     every cause, the pictures by relative path, the retired tests and the builder's decisions.
     Nothing here is bounded; the PR is."""
@@ -79,31 +70,30 @@ def markdown(contract, tip, run_id, gates, review, receipts, note, finish, preex
            f"Finish state: {finish.get('state')}; record {finish.get('record')}; run {finish.get('run')}; "
            f"merge {finish.get('merge')}" + (f" ({'; '.join(finish.get('why') or [])})" if finish.get("why") else ""),
            f"Code tip {tip[:9]}; harness {harness or 'unknown'}.", ""]
+    rec += note_sections(note)
     rule = [f"- {x}" for x in firstscreen.yours_to_rule(stops)]
     rec += ["## Yours to rule", ""] + (rule or ["- none"]) + [""]
-    decided = firstscreen.decided_for_you(note, answers)
+    decided = firstscreen.decision_lines(note.get("decisions"))
+    if note.get("measures"):
+        rec += [f"## {firstscreen.MEASURES}", ""] + [f"- {x}" for x in note["measures"]] + [""]
+    if note.get("amendments"):
+        rec += [f"## {firstscreen.AMENDMENTS}", ""] + [f"- {x}" for x in note["amendments"]] + [""]
+    if note.get("unread"):
+        rec += [f"## {firstscreen.UNREAD}", ""] + [f"- {x}" for x in note["unread"]] + [""]
     if decided:
-        rec += ["## Decided for you (an answer overrules)", ""] + [f"- {x}" for x in decided] + [""]
+        rec += [f"## {firstscreen.DECISIONS}", ""] + [f"- {x}" for x in decided] + [""]
     rec += ["## Every item", ""]
     if goals:
         met, total, grey = goals_met(goals, receipts)
         rec += [f"GOALS MET {met}/{total}" + (f" ({grey} not testable here)" if grey else ""), ""]
-    rec += ["| item | verdict | what was seen | measured under |", "| --- | --- | --- | --- |"]
-    rec += [f"| {plain(r.get('item'))} | {r.get('state')} | {seen(r, 150)} | {_identity(r)} |" for r in ordered]
+    rec += ["| item | verdict | what was seen |", "| --- | --- | --- |"]
+    rec += [f"| {plain(r.get('item'))} | {r.get('state')} | {seen(r, 150)} |" for r in ordered]
     rec.append("")
     rec += ["## Items by id", ""]
     for r in ordered:
         st = r.get("state", "") + (("/" + str(r["substate"])) if r.get("substate") else "")
         rec.append(f"- {r.get('item')} {st}: {(r.get('observed') or '')[:300]}")
     rec.append("")
-    if slices:
-        rec += ["## Slices", "", "| issue | verdict | tip | WORKS | BROKEN | UNMEASURED |", "| --- | --- | --- | --- | --- | --- |"]
-        for s in slices:
-            rc = s.get("receipts") or {}
-            rec.append(f"| #{s.get('issue')} | {s.get('verdict')} | {(s.get('tip') or '')[:9]} | {rc.get('WORKS', 0)} | {rc.get('BROKEN', 0)} | {rc.get('UNMEASURED', 0)} |")
-        rec.append("")
-    if contract.get("success"):
-        rec += ["## Success (read after the merge)", ""] + [f"- {x}" for x in success.lines(contract["success"])] + [""]
     rec += pictures.markdown(pictures_rel, items, receipts, plain)
     nums = [f"- {plain(r.get('item'))}: {seen(r, 160)}" for r in receipts
             if (next((x for x in items if x.get("item") == r.get("item")), None) or {}).get("kind") == "measure"]
@@ -113,7 +103,6 @@ def markdown(contract, tip, run_id, gates, review, receipts, note, finish, preex
         videos = _all_videos(evidence, receipts)
         if videos:
             rec += ["## Films (sent by the relay; not in git)", ""] + [f"- {plain(i)}: {Path(v).name}" for i, v in videos] + [""]
-    rec += _answers_lines(answers)
     befores = [(it.get("item"), it.get("before")) for it in note.get("items") or [] if it.get("before")]
     if befores:
         rec += ["## What was wrong", ""] + [f"- {i}: {b}" for i, b in befores] + [""]
@@ -137,21 +126,15 @@ def markdown(contract, tip, run_id, gates, review, receipts, note, finish, preex
     for g in gates or []:
         if g.get("ci_parity"):
             continue
-        rec.append(f"- {g.get('name')}: TRUE_EXIT={g.get('true_exit')}" + (f" (UNMEASURED: {g['unmeasured']})" if g.get("unmeasured") else "")
-                   + (f" ({g['fallback']})" if g.get("fallback") else ""))
+        rec.append(f"- {gate_line(g)}")
     for p in preexisting or []:
         rec.append(f"- pre-existing red, not this change's: {p.get('gate')}: {str(p.get('evidence') or p.get('why') or '')[:200]}")
-    rec.append(f"- second reader: {codex_fact or 'none: not run'}")
     rec.append("")
-    rec += firstscreen.audit_lines((allowance or {}).get("audit"), (allowance or {}).get("minutes"))
     rec += ["## Retired tests", ""]
     for t in retired or []:
         rec.append(f"- `{t['path']}`: " + (f"replaced by `{t['replacement']}`, shown failing before: {t['failed_before']}" if t["proven"]
                                            else "NO REPLACEMENT shown failing on the same defect"))
     rec += (["- none"] if not retired else []) + [""]
-    decisions = note.get("decisions") or []
-    if decisions:
-        rec += ["## Decisions (the builder's note)", ""] + [f"- {d.get('text')}" + (f" ({d['ruling']})" if d.get("ruling") else "") for d in decisions] + [""]
     tests = note.get("tests") or []
     if tests:
         rec += ["## Tests", ""] + [f"- `{t.get('path')}`: {t.get('pins')}" for t in tests] + [""]
@@ -192,7 +175,7 @@ def _all_videos(evidence, receipts):
 
 def files_of(j, evidence, pics):
     """{relative name in the record: local path}: every file under evidence but the films,
-    the demo and the PR body; a carried picture from a slice's folder under its own name;
+    the demo and the PR body; a carried picture from its own run's folder under its own name;
     each seat's report."""
     evidence = Path(evidence)
     out = {}
@@ -250,6 +233,7 @@ def publish(j, wt, c, evidence, pics, shadow):
     the `record-published` finish state. Returns {commit, url, pushed, files} or {error}."""
     evidence = Path(evidence)
     files = files_of(j, evidence, pics)
+    files.pop("record.json", None)  # the listing never lists itself, so a second publish of one record is the same commit
     (evidence / "record.json").write_text(json.dumps({"run_id": j.run_id, "files": sorted(files)}, indent=2), encoding="utf-8")
     files["record.json"] = evidence / "record.json"
     blobs = []
@@ -290,45 +274,28 @@ def publish(j, wt, c, evidence, pics, shadow):
 # ── the landing, the same for every beat ───────────────────────────────
 
 
-def write_local(j, wt, contract, evidence, base_sha, note, stops, gates=(), review=None, receipts=(), **md):
-    """record.md for a run that ends before it lands (stopped for the owner, or a slice
-    inside a wave ending `built`): the same one record, written in place, never published.
-    Returns its path."""
-    finish = firstscreen.finish_state(stops, list(receipts or []), contract.get("items") or [], "unpublished",
-                                 gates=gates, review=review, harness=j.fact("harness"))
-    path = Path(evidence) / "record.md"
-    path.write_text(markdown(contract, gitops.head_of(wt) or "", j.run_id, list(gates or []), review, list(receipts or []),
-                             note, finish, harness=j.fact("harness"), stops=stops, **md), encoding="utf-8")
-    return str(path)
-
-
 def land(j, wt, c, contract, evidence, base_sha, branch, receipts, gates, preexisting, review, note, shadow, stops,
-         goals=(), extra_why=(), **md):
+         goals=(), extra_why=(), stopped=None, extra=None):
     """Write record.md, publish the record, decide the three finish states and journal them,
-    all before any PR is written. `md` are markdown's extra facts (slices, extra, answers,
-    codex_fact, before, allowance). Returns (finish, published, retired)."""
+    all before any PR is written. `stops` is everything open that only the owner answers; `stopped`
+    says the landing itself could not go on. Returns (finish, published, retired)."""
     items = list(contract.get("items") or []) + list(goals or [])
-    evs = j.events()
     harness = j.fact("harness")
-    how = next((e.get("result") for e in reversed(evs) if e.get("kind") == "loop" and e.get("result")), None)
     retired = retired_tests(wt, base_sha, note)
     pics = pictures.collect(evidence, receipts, items)
-    # the scores ride the record, where the next run reads the last one; the success block
-    # rides the phase view, where the closeout reads it after the merge
+    # the scores ride the record, where the next run reads the last one
     battery.write_scores(evidence, receipts, gitops.head_of(wt), j.run_id, base_sha)
-    md = dict(md, extra=list(md.get("extra") or []) + battery.report_lines(receipts) or None)
-    if contract.get("success"):
-        j.record(success=contract["success"])
-    facts = dict(gates=gates, preexisting=preexisting, review=review, goals=goals, extra_why=extra_why, loop_end=how,
+    extra = list(extra or []) + battery.report_lines(receipts) or None
+    facts = dict(gates=gates, preexisting=preexisting, review=review, goals=goals, extra_why=extra_why,
                  changed=str(gitops.head_of(wt) or "") != str(base_sha or ""),
-                 harness=harness)
+                 harness=harness, stopped=stopped)
     draft = firstscreen.finish_state(stops, receipts, items, "unpublished", **facts)
     (evidence / "record.md").write_text(
         markdown(contract, gitops.head_of(wt), j.run_id, gates, review, receipts, note, draft, preexisting=preexisting,
                  goals=goals, pictures_rel=pictures.relative(pics), retired=retired, evidence=evidence,
-                 harness=harness, stops=stops, **md), encoding="utf-8")
+                 harness=harness, stops=stops, extra=extra), encoding="utf-8")
     published = publish(j, wt, c, evidence, pics, shadow) if c.get("repo") else {"error": "no repo"}
     fs = firstscreen.finish_state(stops, receipts, items, "published" if published.get("commit") else "unpublished", **facts)
-    j.append("finish", state=RUN_COMPLETE if fs["run"] == "complete" else "run-stopped", run=fs["run"], how=how)
+    j.append("finish", state=RUN_COMPLETE if fs["run"] == "complete" else "run-stopped", run=fs["run"])
     j.append("finish", state=fs["merge_state"], merge=fs["merge"], why=fs["why"])
     return fs, published, retired

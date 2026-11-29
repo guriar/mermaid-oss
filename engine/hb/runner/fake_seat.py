@@ -26,7 +26,7 @@ def sh(*args):
 
 def main():
     brief = sys.stdin.read()
-    role = os.environ.get("HB_SEAT_ROLE", "build")
+    role = os.environ.get("HB_SEAT_ROLE", "review")
     label = os.environ.get("HB_SEAT_LABEL", role)
     attempt = int(os.environ.get("HB_ATTEMPT", "1"))
     out = Path(os.environ["HB_OUTPUT_PATH"])
@@ -34,9 +34,10 @@ def main():
     sp = os.environ.get("FAKE_SCRIPT")
     if sp and Path(sp).exists():
         script = json.loads(Path(sp).read_text(encoding="utf-8"))
-    # a seat journaled under a name of its own (a merge seat is a build seat named merge-<n>)
-    # is scripted by that name first; a drive shard (verify.2) is still scripted by its role
-    own = label.split(".")[0] != role
+    # a seat journaled under a name of its own is scripted by that name first; a drive shard
+    # (verify.2) is still scripted by its role, and a reader (review.<runtime>) by its own name
+    suffix = label.split(".", 1)[1] if "." in label else ""
+    own = label != role and not suffix.isdigit()
     spec = ((script.get(f"{label}.{attempt}") or script.get(label) if own else None)
             or script.get(f"{role}.{attempt}") or script.get(role) or {"mode": "ok"})
     issue = os.environ.get("HB_ISSUE", "#0").lstrip("#")
@@ -65,30 +66,20 @@ def main():
     for rel in spec.get("touch") or []:
         p = Path(rel)
         p.parent.mkdir(parents=True, exist_ok=True)
-        # one marker line, once: two fake builds of one file end identical, so two slices
-        # touching it merge clean in the wave drill instead of conflicting on line counts
+        # one marker line, once: two fake edits of one file end identical
         text = p.read_text(encoding="utf-8") if p.exists() else ""
         if "# fake" not in text:
             p.write_text(text + ("\n" if text and not text.endswith("\n") else "") + "# fake\n", encoding="utf-8")
         sh("git", "add", rel)
     for rel, text in (spec.get("write") or {}).items():
         # a whole file as the drill wrote it: a changelog heading, a manifest line;
-        # `{issue}` in the path or the text is the seat's issue, so two slices write apart
+        # `{issue}` in the path or the text is the seat's issue, so two runs write apart
         rel, text = rel.replace("{issue}", issue), text.replace("{issue}", issue)
         p = Path(rel)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
         sh("git", "add", rel)
-    for rel in spec.get("touch_rows") or []:
-        # one row per issue, so two slices of a wave drill collide on the append-only file
-        p = Path(rel)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        text = p.read_text(encoding="utf-8") if p.exists() else ""
-        row = json.dumps({"issue": os.environ.get("HB_ISSUE", "#0"), "fake": True})
-        if row not in text:
-            p.write_text(text + ("\n" if text and not text.endswith("\n") else "") + row + "\n", encoding="utf-8")
-        sh("git", "add", rel)
-    if spec.get("touch") or spec.get("touch_rows") or spec.get("write"):
+    if spec.get("touch") or spec.get("write"):
         sh("git", "-c", "user.email=fake@seat", "-c", "user.name=fake", "commit", "-q", "--allow-empty", "-m",
            f"fake {role} {attempt}")
     if spec.get("exec"):
@@ -107,20 +98,14 @@ def main():
     scope = asked.group(1) if asked else "full"
 
     bodies = {
-        "build": {"schema": "build-note/v1", "goal": "fake goal",
-                  "items": [{"item": "HF-01", "status": "built", "before": "x.py:1 did nothing"}],
-                  "decisions": [], "files": [{"path": "x.py", "owns": "nothing", "expensive": "none",
-                                              "deleted": "none"}],
-                  "needs_authority": [], "tests": [], "changelog": "fake", "docs": []},
         "review": {"schema": "review-findings/v3", "scope": scope,
                    "attested_tip": head, "goal_verdict": {"met": True, "misses": []},
-                   "findings": [], "codex": {"read": False, "adopted": 0, "refuted": 0}},
+                   "findings": []},
         "verify": {"schema": "verify-report/v2", "venue": "v-fake", "served_sha": head,
                    "items": [{"item": "HF-01", "state": "WORKS", "substate": None,
                               "seen": "it worked", "observed": "it worked", "situation": "fresh venue",
                               "paths_tried": ["happy"], "scenario": None, "capture": None,
                               "plan": "plan.md", "tenant_id": "tenant-fake", "evidence": ["plan.md"]}]},
-        "discovery": {"schema": "discovery-report/v1", "served_sha": head, "finds": []},
         "demo": {"schema": "demo/v1", "brief_words": len(brief.split())},
     }
     body = bodies[role]

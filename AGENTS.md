@@ -6,7 +6,10 @@ engine enforces it, and the reason is written where the rule lives.
 
 ## The shape
 
-- Seven foundations under `engine/hb/`: beats (the doors a person opens), runner (seats),
+- The work goes through the factory (`commands/factory.md`): the session that understands the ask
+  opens a worktree, builds, asks for a review, runs the gates, audits on the venue and lands, each
+  step one `hb` verb with a receipt. Nothing builds on its own; a seat only reviews or drives.
+- Seven foundations under `engine/hb/`: beats (the verbs a session types), runner (seats),
   contract (rules, cases, states, proofs), venue (the product's running sandbox, reached only
   through its command strings), gates (the product's checks and their verdicts), record (what a
   run writes and shows), rig (helpers, versions, drills). Imports flow one way: beats may import
@@ -36,8 +39,16 @@ engine enforces it, and the reason is written where the rule lives.
    words. Docs carry current truth: no dates, no issue numbers. No em dashes. LF line endings.
 7. Every number of seconds is a fuse or a delay. A fuse bounds a hang and costs nothing on a
    healthy run. A delay fires on every run and stands in for a signal the host did not give;
-   it is written beside the signal it replaces, is config, and the run's grade line shows what
-   it cost. A delay nobody can name the signal for is deleted.
-8. The loop's stopping rule is five facts from receipts (`firstscreen.score`), never a seat's
-   estimate; what a finding costs is decided once (`policy.route_findings`). A new rule about
-   when work is done goes there, not into a beat.
+   it is written beside the signal it replaces and is config. A delay nobody can name the signal
+   for is deleted.
+8. Merge readiness is five facts from receipts (`firstscreen.score`), never a seat's estimate;
+   what a finding costs is decided once (`policy.route_findings`). A new rule about when work is
+   done goes there, not into a verb.
+
+## Titles
+
+A PR, an issue and a commit are each titled `type(area): summary`. The type is one of feat, fix,
+refactor, perf, test, docs, chore, revert. The area is the part of the harness an engineer would name
+(landing, review, closeout). The summary says what changed, in the imperative and in plain words, in
+under seventy characters, with no issue number and no word of the harness's. `fix(landing): refuse a
+push the remote refused`. A reader a year on learns from the title alone what kind of change it was and where.

@@ -1,15 +1,22 @@
-"""hb.ledger - the delivery ledger: one row per contract item, and what makes a row valid."""
+"""hb.ledger - the delivery ledger: one row per contract item, and what makes a row valid.
+
+A landing writes its run's rows whole to `ledger.jsonl` in the run's record, which it publishes on the
+run's evidence branch, so nothing it books lands on the run's code branch and moves a measured tip.
+`/promote` folds into paths.ledger_file every record's rows booked at a commit the release carries, and
+any run file an older landing committed under `runs/` beside it.
+
+    hb ledger fold [--write] [--head <ref>] [--hold <PR>]
+"""
 
 import json
 import os
-import re
 import time
 import uuid
 from pathlib import Path
 
-from hb.rig.gh import _anchor_goal_ids
-from hb.contract.manifest import _manifest_items, _manifest_read
-from hb.rig.common import _ledger_path, _ledger_read, canon, cfg, die, doc_root, now_iso, out, state_dir
+from hb.contract.manifest import _manifest_ids, _manifest_items, _manifest_read
+from hb.rig.common import (_ledger_files, _ledger_path, _ledger_read, canon, cfg, die, doc_root, now_iso, out,
+                           run_ledger_file, state_dir)
 
 
 _LEDGER_STATES = ("WORKS", "BROKEN", "UNMEASURED", "DIVERGED")
@@ -73,10 +80,8 @@ def _ledger_append_guard(prior, nxt):
 
 
 def _receipts_path(c, issue):
-    """v9: ONE receipts file per slice. The candidate-directory layout is gone:
-    it split a slice's evidence across two trees (a receipt here, a candidate
-    there) that could disagree, and a host-global candidates dir let one slice's
-    fold sweep a sibling's pending rows."""
+    """ONE receipts file per run, under its evidence: a second tree of pending rows could
+    disagree with it, and a host-wide one let one run's fold sweep another's rows."""
     return state_dir(c) / "evidence" / str(issue).lstrip("#") / "receipts.jsonl"
 
 
@@ -179,12 +184,10 @@ def cmd_ledger(a):
                  "verdict": "works-without-evidence", "item": a.item}, 2)
         # A WORKS or BROKEN row states the SITUATION the verifier built before
         # driving (the fixture recipe made real: which venue state, what
-        # was placed, which screen it started from). Every false red of one
-        # whole wave was a route the verifier invented; a row that cannot say what it built
-        # can only be untested. Design-source rows re-read a capture and build nothing.
+        # was placed, which screen it started from); a row that cannot say what it built
+        # can only be untested, because an invented route reads as a false red.
         _situation = (getattr(a, "situation", None) or "").strip()
-        if state in ("WORKS", "BROKEN", "DIVERGED") and not _situation \
-                and (getattr(a, "source", None) or "slice") != "design":
+        if state in ("WORKS", "BROKEN", "DIVERGED") and not _situation:
             out({"error": "ledger receipt: a WORKS or BROKEN row needs --situation "
                           "\"<what was built before the drive: the venue state, the rows placed, "
                           "the screen it started on>\". Without it the row is UNMEASURED/"
@@ -203,60 +206,27 @@ def cmd_ledger(a):
                  "verdict": "evidence-missing", "missing": missing}, 2)
         # Verify the item exists in the manifest AT THE DECLARED REV. A row for an
         # item@rev the manifest does not carry cannot be joined to anything.
-        slug = a.slug or a.wave
+        slug = a.slug
         rev = a.rev
         manifest_state = "absent"
         doc = None
         if slug:
             doc, merr = _manifest_read(slug, root)
             if merr and root != canon():
-                # composed receipts written from the wave
-                # worktree read no manifest (the tree lacked it) and landed at rev 0.
-                # The canon copy is the fallback, and the row names which answered.
+                # a worktree that lacks the file reads canon's copy, and the row names which answered
                 _doc2, _merr2 = _manifest_read(slug, canon())
                 if not _merr2:
                     doc, merr = _doc2, None
             if merr:
                 # v9.1 (N): a missing or unusable manifest no longer refuses. The
                 # row is filed with `manifest: "absent"` and --item is taken as the
-                # caller gave it. A slice with no manifest still delivers things,
+                # caller gave it. A run with no contract still delivers things,
                 # and refusing its receipts left the delivery unrecorded entirely.
                 doc = None
-        # A GOAL row is checked against the ANCHOR, never the manifest: the wave's
-        # goals live in the anchor's `## GOAL` block and no manifest item carries
-        # their ids. Without this door the only contract items a wave owns as a
-        # whole could never be filed as rows, and they were written as prose.
-        is_goal = bool(re.fullmatch(r"G\d+", a.item or ""))
-        if is_goal:
-            anchor_arg = (getattr(a, "anchor", None) or "").strip()
-            if not anchor_arg:
-                out({"error": f"ledger receipt: {a.item!r} is a GOAL id, and a wave's "
-                              "goals are declared on its ANCHOR, not in the manifest. "
-                              "Pass --anchor <issue> so the id is checked against what "
-                              "the wave set out to do.",
-                     "verdict": "goal-without-anchor", "item": a.item}, 2)
-            goal_ids, goal_why = _anchor_goal_ids(c, anchor_arg)
-            if a.item not in goal_ids:
-                out({"error": f"ledger receipt: {a.item!r} is not declared in the "
-                              f"`## GOAL` block of anchor "
-                              f"#{anchor_arg.lstrip('#')}"
-                              + (f" ({goal_why})" if goal_why else "")
-                              + ". A goal row for an id the wave never set joins to "
-                                "nothing and would read as extra delivery.",
-                     "verdict": "unknown-goal", "known_ids": goal_ids}, 2)
-            if doc is not None:
-                manifest_state = doc["_path"]
-            if rev is None:
-                # The goal is the wave's, not one item's, so it is bound to the
-                # manifest as a whole: its top-level rev, or 0 where none is read.
-                try:
-                    rev = int(doc.get("rev")) if doc is not None else 0
-                except (TypeError, ValueError):
-                    rev = 0
-        elif doc is not None:
+        if doc is not None:
             manifest_state = doc["_path"]
-            hit = [it for it in _manifest_items(doc)
-                   if isinstance(it, dict) and str(it.get("id")) == a.item]
+            bookable = _manifest_ids(doc)
+            hit = [bookable[a.item]] if a.item in bookable else []
             if not hit:
                 out({"error": f"ledger receipt: item {a.item!r} is not in manifest "
                               f"{doc['_path']}. The ledger's rows ARE the manifest's "
@@ -283,11 +253,9 @@ def cmd_ledger(a):
         # refused every stack-failed row of a run and lost the record.
         # A measure item, or a row the verifier read from the tree or a unit pin
         # (--no-venue), read no venue either; a venue-driven kind always names its tenant.
-        item_kind = str((hit[0].get("kind") if not is_goal and doc is not None else "") or "").lower()
+        item_kind = str((hit[0].get("kind") if doc is not None else "") or "").lower()
         tenant_id = (getattr(a, "tenant_id", None) or "").strip() or None
         no_venue = (getattr(a, "no_venue", None) or "").strip() or None
-        if item_kind == "measure" and not no_venue:
-            no_venue = "a measure item reads no venue"
         venue_free = bool(no_venue) and item_kind not in VENUE_DRIVEN_KINDS
         if not tenant_id and not declared_out and state != "UNMEASURED" and not venue_free:
             out({"error": "ledger receipt: --tenant-id is required"
@@ -310,12 +278,10 @@ def cmd_ledger(a):
             "written_ts": now_iso(),               # 'evidence exists' and 'the gate
             "item": a.item, "rev": rev,            # ran' are the same fact
             "state": state, "substate": sub,
-            # a wave-less slice books under `standalone`, so the `next` hint below runs
             "sha": a.sha, "issue": f"#{issue}",
-            "wave": a.wave or "standalone",
             "slug": slug,
             "observed": (a.observed or None) if not declared_out else
-                        f"DECLARED OUT-OF-WAVE, never driven: {declared_out}",
+                        f"DECLARED OUT OF THE RUN, never driven: {declared_out}",
             "situation": _situation or None,
             "ruling": (getattr(a, "ruling", None) or None),
             "plan": (getattr(a, "plan", None) or None),
@@ -337,56 +303,40 @@ def cmd_ledger(a):
                           "code identity behind it.",
             },
         }
-        # v9: --source says whether this row came from the SLICE's own drive or
-        # from the composed wave drive. `append` resolves a composed row over a
-        # slice row for the same item, which is the only precedence rule left.
-        receipt["source"] = (getattr(a, "source", None) or "slice")
-        if is_goal:
-            receipt["kind"] = "goal"
-            receipt["anchor"] = str(anchor_arg).lstrip("#")
         rp = _receipts_path(c, issue)
         rp.parent.mkdir(parents=True, exist_ok=True)
-        # ONE file per slice, appended a line at a time. Append mode plus a single
-        # line per write is atomic enough for the concurrency this actually sees
-        # (one writer per slice), and a torn line is visible as a parse error at
-        # append time rather than a silently missing row.
+        # one line per write is atomic enough for one writer per run, and a torn line
+        # shows as a parse error at append time rather than a silently missing row
+
         with rp.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(receipt, ensure_ascii=False) + "\n")
         out({"verdict": "receipt-written", "receipts": str(rp),
-             "receipt_id": receipt["receipt_id"], "source": receipt["source"],
+             "receipt_id": receipt["receipt_id"],
              "item": a.item, "rev": rev, "state": state, "substate": sub,
              "env_identity_status": receipt["env_identity"]["status"],
-             "next": f"`hb ledger append --wave {receipt['wave']}` resolves the "
-                     "wave's receipts and appends the live rows to the tracked "
-                     "ledger (single writer)."}, 0)
+             "next": f"`hb ledger append --issues {issue}` resolves the run's receipts "
+                     "and appends the live rows to the tracked ledger (single writer)."}, 0)
 
     # -- append ---------------------------------------------------------------
     if a.op == "append":
-        # SINGLE WRITER by construction: one process, one lock, one append pass.
-        # Slices write their own receipts files concurrently; this is the only
-        # thing that touches the cumulative ledger.
-        if not a.wave:
-            out({"error": "ledger append: --wave <slug> is required - it names "
-                          "whose receipts to resolve.",
-                 "verdict": "append-unscoped"}, 2)
-        # The one source of which rows to fold: the receipts files of the issues the runner
-        # names with --issues (each slice's own), and the anchor's (a receipts file
-        # on disk is the record).
+        # The run's own file, rewritten whole from its live rows, so a repeated landing books each item once
+        # and two open PRs never write one file; the cumulative file is written only by `ledger fold`.
+        # The one source of which rows to write: the receipts files of the runs named
+        # with --issues (a receipts file on disk is the record).
         only = sorted({x.strip().lstrip("#") for x in str(getattr(a, "issues", None) or "").split(",") if x.strip()})
+        if not only:
+            out({"error": "ledger append: --issues <id,...> is required; it names whose receipts to resolve.",
+                 "verdict": "append-unscoped"}, 2)
+        if not (getattr(a, "run", None) or "").strip():
+            out({"error": "ledger append: --run <run id> is required; it names the run's own file under runs/.",
+                 "verdict": "append-no-run"}, 2)
         miss = [i for i in only if not _receipts_path(c, i).exists()]
         if miss:
             out({"error": f"ledger append: --issues names {miss} and no receipts file exists for them.",
-                 "verdict": "issues-not-in-wave"}, 2)
-        slices = [(i, {"wave": a.wave, "issue": f"#{i}"}) for i in only]
-        # a composed drive files its GOAL and cross-slice rows on the ANCHOR;
-        # named with --anchor, its receipts file is read too.
-        _anchor = (getattr(a, "anchor", None) or "").lstrip("#")
-        if _anchor and _anchor not in {i for i, _ in slices} and _receipts_path(c, _anchor).exists():
-            slices.append((_anchor, {"wave": a.wave, "issue": f"#{_anchor}",
-                                     "_attribution": "anchor receipts (composed drive)"}))
-        # Read every receipt line for those slices.
+                 "verdict": "issues-without-receipts"}, 2)
+        # Read every receipt line for those runs.
         rows, unreadable = [], []
-        for issue, _d in slices:
+        for issue in only:
             rp = _receipts_path(c, issue)
             if not rp.exists():
                 continue
@@ -404,18 +354,11 @@ def cmd_ledger(a):
                           "with no sign anything was dropped.",
                  "verdict": "receipts-unreadable", "unreadable": unreadable[:10]}, 2)
 
-        # -- resolve the LIVE row per item id ---------------------------------
-        # A `composed` row beats a `slice` row (the composed drive is the later,
-        # wider measurement of the same item); otherwise the latest timestamp
-        # wins. That is the whole precedence rule in v9: no explicit supersession
-        # fields, no SHA-descent arithmetic, no sibling groups.
-        def _rank(r):
-            return (1 if (r.get("source") or "slice") == "composed" else 0,
-                    str(r.get("written_ts") or ""))
+        # -- resolve the LIVE row per item id: the latest receipt wins ---------
         live = {}
         for issue, r in rows:
             key = str(r.get("item"))
-            if key not in live or _rank(r) >= _rank(live[key][1]):
+            if key not in live or str(r.get("written_ts") or "") >= str(live[key][1].get("written_ts") or ""):
                 live[key] = (issue, r)
 
         # -- the only two refusals --------------------------------------------
@@ -423,9 +366,8 @@ def cmd_ledger(a):
         # every cited evidence path must be on disk
         for key, (issue, r) in sorted(live.items()):
             for evp in (r.get("evidence") or []):
-                # from the wave worktree every evidence path read
-                # 'not on disk' because a relative path was resolved against the cwd.
-                # Harness evidence lives under canon; canon is the second door.
+                # a relative path resolved against a worktree's cwd reads 'not on disk';
+                # harness evidence lives under canon, so canon is the second door
                 if not Path(evp).exists() and not (canon() / evp).exists():
                     problems.append(f"#{issue} {key}: evidence {evp} is not on disk")
         # every item id must be in the manifest
@@ -436,11 +378,6 @@ def cmd_ledger(a):
         manifests, unknown, unchecked = {}, [], []
         for key, (issue, r) in sorted(live.items()):
             slug = r.get("slug")
-            if r.get("kind") == "goal":
-                # A goal row was validated against the anchor's GOAL block when it
-                # was filed; no manifest carries its id, so checking it against one
-                # would refuse every goal the wave declared.
-                continue
             if not slug:
                 unchecked.append(f"#{issue} {key}: no manifest slug on the receipt")
                 continue
@@ -456,8 +393,7 @@ def cmd_ledger(a):
                 unchecked.append(f"#{issue} {key}: manifest {slug!r} not usable "
                                  f"({merr_['verdict']})")
                 continue
-            ids = {str(i.get("id")) for i in _manifest_items(doc_)
-                   if isinstance(i, dict)}
+            ids = set(_manifest_ids(doc_))
             if key not in ids:
                 unknown.append(f"#{issue} {key}: not an item id in {doc_['_path']}")
         problems.extend(unknown)
@@ -469,10 +405,13 @@ def cmd_ledger(a):
                  "verdict": "rows-refused", "problems": problems[:20],
                  "resolved": len(live)}, 2)
 
-        events, lerr = _ledger_read(root)
+        _ledger_path(root)  # refuses when the product names no paths.ledger_file
+        own = Path(a.to) if getattr(a, "to", None) else root / run_ledger_file(a.run.strip())
+        events, lerr = _ledger_read(root, files=[f for f in _ledger_files(root) if f != own])
         if lerr and lerr.get("verdict") == "ledger-damaged":
-            out({**lerr, "error": lerr["error"] + " The append refuses to write to "
+            out({**lerr, "error": lerr["error"] + " The append refuses to book beside "
                                                   "a damaged ledger."}, 2)
+        # a receipt the ledger already holds elsewhere (folded, or in another run's file) is not booked twice
         seen = {e.get("receipt_id") for e in events}
         new_events = []
         for key, (issue, r) in sorted(live.items()):
@@ -485,70 +424,245 @@ def cmd_ledger(a):
                 "item": r.get("item"), "rev": r.get("rev"),
                 "state": r.get("state"), "substate": r.get("substate"),
                 "sha": r.get("sha"), "issue": r.get("issue") or f"#{issue}",
-                "wave": r.get("wave"), "slug": r.get("slug"),
-                "source": r.get("source") or "slice",
+                "slug": r.get("slug"),
                 "observed": r.get("observed"),
                 "evidence": r.get("evidence") or [],
                 "env_identity": r.get("env_identity"),
-                "driven_ts": r.get("written_ts"),
-                **({"kind": "goal", "anchor": r.get("anchor")}
-                   if r.get("kind") == "goal" else {})})
-
-        lp_ = _ledger_path(root)
-        lp_.parent.mkdir(parents=True, exist_ok=True)
-        lock = lp_.with_suffix(".lock")
-        for _ in range(50):
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.close(fd)
-                break
-            except FileExistsError:
-                time.sleep(0.2)
-        else:
-            die("delivery ledger lock held >10s - another append is running (the "
-                "ledger has ONE writer by design); remove the .lock if orphaned", 2)
-        try:
-            # APPEND-ONLY BY CONSTRUCTION. Losing a row must be
-            # IMPOSSIBLE, not merely detectable: the next content is composed from
-            # the prior bytes verbatim, the prefix property is checked BEFORE
-            # anything is written, and the file is re-read afterwards and RESTORED
-            # from the prior bytes if the property does not hold on disk.
-            prior_bytes = lp_.read_bytes() if lp_.exists() else b""
-            nxt = _ledger_compose(prior_bytes, new_events)
-            gerr = _ledger_append_guard(prior_bytes, nxt)
-            if gerr:
-                out({"error": "ledger append: the composed content would LOSE rows "
-                              "already on disk. NOTHING was written. " + gerr["why"],
-                     "verdict": "append-refused-would-drop-rows",
-                     "ledger": str(lp_), **gerr}, 2)
-            tmp_ = Path(str(lp_) + ".tmp")
-            tmp_.write_bytes(nxt)
-            os.replace(tmp_, lp_)
-            verr = _ledger_append_guard(prior_bytes, lp_.read_bytes())
-            if verr:
-                tmp_.write_bytes(prior_bytes)
-                os.replace(tmp_, lp_)
-                out({"error": "ledger append: the ledger ON DISK after the write no "
-                              "longer carries every row it carried before. The prior "
-                              "bytes were RESTORED and the append is refused. "
-                              + verr["why"],
-                     "verdict": "append-post-write-drop-restored",
-                     "ledger": str(lp_), **verr}, 2)
-        finally:
-            try:
-                os.remove(lock)
-            except OSError:
-                pass
+                "driven_ts": r.get("written_ts")})
+        own.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ = Path(str(own) + ".tmp")
+        tmp_.write_bytes(_ledger_compose(b"", new_events))
+        os.replace(tmp_, own)
         out({"verdict": "appended", "appended": len(new_events),
              "event_ids": [e["event_id"] for e in new_events],
              "resolved_rows": len(live), "receipts_read": len(rows),
              "item_ids_unchecked": unchecked,
-             "slices": sorted({i for i, _ in slices}),
+             "issues": only,
              "already_present": len(live) - len(new_events),
-             "ledger": str(lp_),
-             "note": "the ledger is a TRACKED file - commit it with the wave that "
-                     "produced these rows."}, 0)
+             "ledger": str(own),
+             "note": "the landing publishes the run's ledger in its record; /promote folds it into paths.ledger_file."}, 0)
+
+    if a.op == "fold":
+        _fold(root, a.write, a.head or f"origin/{(c.get('branches') or {}).get('landing') or 'dev'}", a.hold or [])
 
     die(f"unknown ledger op {a.op}")
 
 
+def _row_key(row):
+    """What makes two rows one: the receipt a row was booked from, else its own event id."""
+    return row.get("receipt_id") or row.get("event_id")
+
+
+def _append_rows(path, rows):
+    """Append `rows` to the cumulative file under its lock. Losing a row must be IMPOSSIBLE, not merely
+    detectable: the next content is composed from the prior bytes verbatim, the prefix property is checked
+    BEFORE anything is written, and the file is re-read afterwards and RESTORED if it does not hold on disk."""
+    lock = path.with_suffix(".lock")
+    for _ in range(50):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            break
+        except FileExistsError:
+            time.sleep(0.2)
+    else:
+        die("delivery ledger lock held >10s - another fold is running (the "
+            "ledger has ONE writer by design); remove the .lock if orphaned", 2)
+    try:
+        prior_bytes = path.read_bytes() if path.exists() else b""
+        nxt = _ledger_compose(prior_bytes, rows)
+        gerr = _ledger_append_guard(prior_bytes, nxt)
+        if gerr:
+            out({"error": "ledger fold: the composed content would LOSE rows "
+                          "already on disk. NOTHING was written. " + gerr["why"],
+                 "verdict": "append-refused-would-drop-rows",
+                 "ledger": str(path), **gerr}, 2)
+        tmp_ = Path(str(path) + ".tmp")
+        tmp_.write_bytes(nxt)
+        os.replace(tmp_, path)
+        verr = _ledger_append_guard(prior_bytes, path.read_bytes())
+        if verr:
+            tmp_.write_bytes(prior_bytes)
+            os.replace(tmp_, path)
+            out({"error": "ledger fold: the ledger ON DISK after the write no "
+                          "longer carries every row it carried before. The prior "
+                          "bytes were RESTORED and the fold is refused. "
+                          + verr["why"],
+                 "verdict": "append-post-write-drop-restored",
+                 "ledger": str(path), **verr}, 2)
+    finally:
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+
+
+RECORD_LEDGER = "ledger.jsonl"  # a run's rows, in its record on evidence/<run id>
+
+
+def _held_runs(prs):
+    """The run ids of the PRs the owner held back, read from each PR's head branch through gh."""
+    from hb.rig.common import gh
+    from hb.rig.gitops import HERE_BRANCH_PREFIX, run_id_for
+    held = set()
+    for pr in prs:
+        rc, o, e = gh(["pr", "view", str(pr), "--json", "headRefName"])
+        try:
+            name = str(json.loads(o or "{}").get("headRefName") or "") if rc == 0 else ""
+        except ValueError:
+            name = ""
+        if not name:
+            die(f"ledger fold: PR {pr} cannot be read through gh: {(e or o or '').strip()[:200]}", 2)
+        if name.startswith(HERE_BRANCH_PREFIX):
+            held.add(run_id_for(name[len(HERE_BRANCH_PREFIX):]))
+    return held
+
+
+def _record_rows(root, head, held):
+    """{run id: its rows}: each run's ledger in its record on `evidence/<run id>`, taken when every row was booked at
+    a commit `head` carries, so only a run whose measured tip merged is folded, and none the owner held back."""
+    from hb.rig import gitops
+    # a checkout with no origin reads the records its own landings made
+    prefix = "refs/heads/evidence/"
+    if gitops.git(root, "remote", "get-url", "origin")[0] == 0:
+        rc, _, e = gitops.git(root, "fetch", "-q", "origin", "+refs/heads/evidence/*:refs/remotes/origin/evidence/*",
+                              timeout=600)
+        if rc != 0:
+            die(f"ledger fold: the evidence branches cannot be fetched: {e.strip()[:200]}", 2)
+        prefix = "refs/remotes/origin/evidence/"
+    rc, refs, _ = gitops.git(root, "for-each-ref", "--format=%(refname)", prefix)
+    found = {}
+    for ref in refs.split():
+        run_id = ref[len(prefix):]
+        if run_id in held:
+            continue
+        rc, text, _ = gitops.git(root, "show", f"{ref}:evidence/{run_id}/{RECORD_LEDGER}")
+        if rc != 0:
+            continue
+        try:
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except ValueError as ex:
+            die(f"ledger fold: the record ledger on {ref} does not parse ({ex}); nothing was folded", 2)
+        shas = {str(r.get("sha") or "") for r in rows}
+        if rows and all(sha and gitops.git(root, "merge-base", "--is-ancestor", sha, head)[0] == 0 for sha in shas):
+            found[run_id] = rows
+    return found
+
+
+def _fold(root, write, head, hold):
+    """/promote's fold: every merged run's rows appended to paths.ledger_file, from its record (_record_rows) and
+    from any run file an older landing committed under runs/, by run and then line; the folded run files removed.
+    A row whose receipt or event id the file already holds is not appended twice."""
+    main = _ledger_path(root)
+    runs = _ledger_files(root)[1:]
+    events, err = _ledger_read(root, files=[main])
+    if err and err.get("verdict") != "ledger-absent":
+        out({**err, "error": err["error"] + " Nothing was folded."}, 2)
+    seen = {_row_key(e) for e in events} - {None}
+    fresh, already, batches = [], 0, []
+    for path in runs:
+        rows, rerr = _ledger_read(root, files=[path])
+        if rerr:
+            out({**rerr, "error": rerr["error"] + " Nothing was folded."}, 2)
+        batches.append(rows)
+    recorded = _record_rows(root, head, _held_runs(hold))
+    batches += [recorded[r] for r in sorted(recorded)]
+    for rows in batches:
+        for row in rows:
+            key = _row_key(row)
+            if key and key in seen:
+                already += 1
+                continue
+            seen.add(key)
+            fresh.append(row)
+    folded = bool(write and (fresh or runs))
+    if folded:
+        _append_rows(main, fresh)
+        for path in runs:
+            path.unlink()
+    out({"verdict": "folded" if folded else "nothing to fold" if not (fresh or runs) else "dry run",
+         "ledger": main.relative_to(root).as_posix(), "runs": [p.relative_to(root).as_posix() for p in runs],
+         "records": sorted(recorded), "rows": len(fresh), "already": already})
+
+
+# ── booking a run's rows ─────────────────────────────────────────────────────
+
+
+def cited_evidence(r, evidence, fallback=None):
+    """The receipt's capture and evidence files that exist on disk. The verifier writes them
+    relative to the run's evidence directory, so a relative path is resolved there; the
+    `fallback` file is cited when none exists."""
+    cited = [str(r["capture"])] if r.get("capture") else []
+    cited += [str(x) for x in (r.get("evidence") or []) if isinstance(x, str)]
+    found = []
+    for path in cited:
+        p = Path(path)
+        if not p.is_absolute() and evidence is not None and not p.exists():
+            p = Path(evidence) / path
+        if p.exists() and str(p) not in found:
+            found.append(str(p))
+    if not found and fallback and Path(fallback).exists():
+        found.append(str(fallback))
+    return found
+
+
+def _revs_at_tip(contract, wt):
+    """Each item's rev as the manifest in the run's own tree carries it at the tip. The
+    contract was read at the base commit, and a branch that revised an item's words bumped
+    its rev after; a row booked at the base rev reads the revised item as undelivered."""
+    revs = {it["item"]: it.get("rev") or 1 for it in contract["items"]}
+    if not contract.get("manifest"):
+        return revs
+    doc, err = _manifest_read(Path(str(contract["manifest"])).stem, Path(wt))
+    if err:
+        return revs
+    for item_id, it in _manifest_ids(doc).items():
+        if item_id in revs and it.get("rev"):
+            revs[item_id] = it["rev"]
+    return revs
+
+
+def _ledger_rows(j, contract, receipts, wt, tip, venue, slug, evidence=None, served_sha=None):
+    """One ledger row per item through `hb ledger receipt` then `hb ledger append` into the run's record;
+    a refused row is journaled, never dropped. `served_sha` is the venue
+    record's own, never a probe; absent, the row carries none."""
+    from hb.runner import hbcall
+    refused = []
+    n = contract["issue"].lstrip("#")
+    if not receipts:
+        j.append("ledger", rows=0, refused=[], why="no receipts: the drive was skipped or the stand-in never came up")
+        return refused
+    revs = _revs_at_tip(contract, wt)
+    for r in receipts:
+        args = ["ledger", "receipt", "--issue", n, "--item", str(r.get("item")), "--rev", str(revs.get(r.get("item"), 1)),
+                "--state", str(r.get("state")), "--sha", r.get("served_sha") or tip, "--slug", slug]
+        if r.get("tenant_id"):
+            args += ["--tenant-id", str(r["tenant_id"])]
+        elif r.get("no_venue"):
+            args += ["--no-venue", str(r["no_venue"])]
+        if served_sha:
+            args += ["--served-sha", str(served_sha)]
+        if r.get("substate"):
+            args += ["--substate", str(r["substate"])]
+        if r.get("ruling"):
+            args += ["--ruling", str(r["ruling"])]
+        if venue:
+            args += ["--venue", str(venue)]
+        for k in ("observed", "situation", "plan"):
+            if r.get(k):
+                val = str(r[k])
+                if k == "observed" and r.get("carried"):
+                    val = "carried, not re-driven after the repair diff: " + val
+                args += [f"--{k}", val]
+        for path in cited_evidence(r, evidence):
+            args += ["--evidence", path]
+        rc, js, text = hbcall.hb(args, cwd=wt, timeout=120)
+        if rc != 0:
+            refused.append({"item": r.get("item"), "why": (js.get("error") if isinstance(js, dict) else None) or text[-200:]})
+    # --issues scopes the append to THIS run's receipts; the rows go into the run's record, published on its evidence branch, never onto the run's code branch
+    to = Path(evidence or state_dir() / "runs" / j.run_id / "evidence") / RECORD_LEDGER
+    rc, js, text = hbcall.hb(["ledger", "append", "--issues", n, "--run", j.run_id, "--to", str(to)], cwd=wt, timeout=120)
+    if rc != 0:
+        refused.append({"item": "append", "why": (js.get("error") if isinstance(js, dict) else None) or text[-200:]})
+    j.append("ledger", rows=len(receipts) - len([x for x in refused if x["item"] != "append"]), refused=refused)
+    return refused
