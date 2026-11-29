@@ -21,6 +21,7 @@ from pathlib import Path
 
 from hb.rig.common import HB_ENTRY, _unlink_reparse_points, canon, cfg, now_iso, out, report_text
 from hb.rig import gitops
+from hb.rig import versions
 from hb.venue import adapter
 from hb.venue import devshops
 from hb.runner import adapters
@@ -123,13 +124,23 @@ def local_venue(run_id, sha):
 
 def local_down(venue, tree):
     """The local venue down and its throwaway tree removed; what was left, if anything. Every linked folder in
-    the tree goes first, as a link, so the remove can never follow one into what it points at."""
-    adapter.down(venue["name"]) if venue else None
+    the tree goes first, as a link, so no delete can follow one into what it points at. Git drops its record
+    of the tree and then gives up on a product's deepest package paths, leaving the whole folder behind, so
+    what git left is deleted here by its long path."""
+    adapter.down(venue["name"], tree=tree) if venue else None
     if tree is None or not tree.exists():
         return None
-    _unlink_reparse_points(Path(tree))
-    rc, _o, err = gitops.git(canon(), "worktree", "remove", "--force", str(tree))
-    return None if rc == 0 else f"left {tree}: {err.strip()[:200]}"
+    tree = Path(tree)
+    _unlink_reparse_points(tree)
+    gitops.git(canon(), "worktree", "remove", "--force", str(tree))
+    if tree.exists():
+        try:
+            # the long-path form: a package folder nests deeper than the 260 characters a plain path may hold
+            versions.remove_tree("\\\\?\\" + str(tree.resolve()) if os.name == "nt" else str(tree))
+        except OSError as ex:
+            return f"left {tree}: {str(ex)[:200]}"
+    gitops.git(canon(), "worktree", "prune")
+    return None
 
 
 def brief(owed, out_dir, venue):

@@ -279,7 +279,7 @@ def cmd_venue_down(a):
             elif not adapter.declared():
                 steps.append({"step": step, "status": "unmeasured", "why": "no venue block in config", "cmd": cmd})
             else:
-                ok, tail = adapter.down(name, keep=a.keep_db)
+                ok, tail = adapter.down(name, keep=a.keep_db, tree=rec.get("worktree"))
                 steps.append({"step": step, "status": "ok" if ok else "unmeasured", "cmd": cmd,
                               "why": None if ok else tail, "db": "kept" if a.keep_db else "dropped"})
         elif step == "browser":
