@@ -6,7 +6,7 @@ the PR still opens (T1). A finding an earlier read left open is still open after
 config change the landing branch brought is not the run's (T4). The title is the session's, sent whole (T5).
 A read of the same tip against the same ask stands (T6). A landing that opened no PR does not exit clean (T7).
 `hb wait` answers when what the run waits on has happened, and a film whose maker went quiet is not waited on (T8).
-A run whose verbs ran on two engines says so (T9).
+A run whose verbs ran on two engines says so (T9). A seat that started long ago and never ended is not running (T10).
 Run:
 
     python drills/gates/landing_tells_the_truth.py
@@ -262,6 +262,14 @@ def main():
         facts = json.loads((repo / ".context" / "harness" / "runs" / "here-waits" / "phase.json").read_text(encoding="utf-8"))
         check("engine: a verb on another engine adds it to the run's engines, and `hb where` says the run changed engines",
               facts.get("engines") == ["0.1.0", opened_on] and "ran on more than one engine" in told, f"{facts.get('engines')} | {told[-300:]}")
+
+        print("drill T10 - a seat that started and never ended is running until its fuse, and gone after")
+        from hb.record import view as view_
+        start = lambda ts: {"kind": "seat", "key": "review-1", "seat": "review", "state": "started", "ts": ts}
+        fresh = view_.datetime.now(view_.timezone.utc).isoformat()
+        check("running: a fresh start with no end row is running; one from long ago is not",
+              [r["what"] for r in view_._running([start(fresh)])] == ["review"] and view_._running([start("2020-01-01T00:00:00+00:00")]) == [],
+              str(view_._running([start(fresh)])))
 
         print("drill T7 - a landing that opened no PR does not exit clean")
         c = json.loads(cfg_path.read_text(encoding="utf-8"))
