@@ -175,8 +175,12 @@ def up(name, worktree, attempt=1, options="", timeout=1800):
     return js, None
 
 
-def down(name, keep=False, timeout=600):
-    rc, _js, text = call("down", timeout=timeout, name=name, keep="--keep" if keep else "")
+def down(name, keep=False, timeout=600, tree=None):
+    """Take the venue down from the tree it was stood in, when the caller knows it and it is still there:
+    `up` runs in that tree, and a product whose tool keeps a venue's state beside the tree finds nothing to
+    stop from anywhere else, answers that all is down, and leaves the product running."""
+    where = tree if tree and Path(tree).is_dir() else None
+    rc, _js, text = call("down", cwd=where, timeout=timeout, name=name, keep="--keep" if keep else "")
     return rc == 0, text[-300:]
 
 

@@ -56,6 +56,8 @@ here, fills the placeholders, and reads one JSON receipt. Every key is a shell l
 | `data_snapshot` | migrations | `{name}` | the venue's data as text; the engine sorts the lines and compares them as text |
 | `ui.driver` | ui | `{session}` `{origin}` in `args` | not a command: the tool spec a tester seat gets; nothing else browser-shaped is handed to a seat |
 
+The engine runs `down` in the tree it ran `up` in, so a tool that keeps a venue's state beside the tree finds it.
+
 Every placeholder is filled by the stage that calls, and a stage with no value for one refuses;
 only `{options}` and `{keep}` may be empty. A key a declared capability needs and the config
 lacks is a refusal before any seat starts. A

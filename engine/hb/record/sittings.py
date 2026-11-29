@@ -126,10 +126,14 @@ def close(slug, dry_run=False):
     return report
 
 
+def _studio(slug):
+    declared = sitting_dir(slug) / "studio.json"
+    return json.loads(declared.read_text(encoding="utf-8")) if declared.exists() else {}
+
+
 def declared_venues(slug):
     """The venue names the sitting's studio.json declares."""
-    declared = sitting_dir(slug) / "studio.json"
-    return (json.loads(declared.read_text(encoding="utf-8")) if declared.exists() else {}).get("venues") or []
+    return _studio(slug).get("venues") or []
 
 
 def _venues_down(slug, dry_run, report):
@@ -138,24 +142,27 @@ def _venues_down(slug, dry_run, report):
             report["venues"].append({"name": name, "would": "down"})
             continue
         # studio.json names the product's own venue, so the product's down command takes it, never hb's run venue
-        ok, tail = adapter.down(name, timeout=900)
+        ok, tail = adapter.down(name, timeout=900, tree=(_studio(slug).get("trees") or {}).get(name))
         report["venues"].append({"name": name, "down": ok})
         if not ok:
             report["left"].append(f"venue {name}: {tail[-200:]}")
 
 
-def declare_venue(slug, name):
-    """The venue joins studio.json once, before it is up, so a crash mid-up still leaves it closable."""
-    venues = declared_venues(slug)
-    if name not in venues:
+def declare_venue(slug, name, worktree):
+    """The venue joins studio.json with the tree it stands in, before it is up, so a crash mid-up still
+    leaves it closable and its down runs where its up ran."""
+    doc = _studio(slug)
+    venues, trees = doc.get("venues") or [], doc.get("trees") or {}
+    if name not in venues or trees.get(name) != str(worktree):
         path = sitting_dir(slug) / "studio.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"venues": venues + [name]}, indent=2) + "\n", encoding="utf-8")
+        path.write_text(json.dumps({"venues": venues + [name] * (name not in venues), "trees": {**trees, name: str(worktree)}},
+                                   indent=2) + "\n", encoding="utf-8")
 
 
 def studio_up(slug, worktree, name=None):
     name = name or f"studio-{slug}"
-    declare_venue(slug, name)
+    declare_venue(slug, name, worktree)
     receipt, why = adapter.up(name, worktree)
     if not receipt:
         return {"verdict": "not-up", "slug": slug, "venue": name, "why": why}
