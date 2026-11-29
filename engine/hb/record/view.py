@@ -221,9 +221,21 @@ def _counts(rows):
 STAGES = ("open", "build", "review", "audit", "land", "ci", "merge", "closeout", "demo")
 
 
+# a seat's fuse, in minutes: a start older than this with no end row is a process that died without one
+RUNNING_FUSE_MIN = 360
+
+
+def _minutes_since(ts):
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(str(ts).replace("Z", "+00:00"))).total_seconds() / 60
+    except ValueError:
+        return None
+
+
 def _running(evs):
     """The seats and engine steps the journal shows started and not ended, oldest first: what is running now.
-    A seat's rows share its key, an op's its own; a start with no later row under the key is still going."""
+    A seat's rows share its key, an op's its own; a start with no later row under the key is still going,
+    until it is older than any seat's fuse: a process killed with its session writes no end row."""
     live = {}
     for e in evs:
         kind, key = e.get("kind"), e.get("key")
@@ -234,7 +246,7 @@ def _running(evs):
                                  "since": e.get("ts")}
         else:
             live.pop((kind, key), None)
-    return list(live.values())
+    return [r for r in live.values() if (_minutes_since(r["since"]) or 0) <= RUNNING_FUSE_MIN]
 
 
 # the deploy wait's fuse plus the demo seat's, in minutes: a film with no word for longer has no maker
@@ -249,11 +261,8 @@ def _film(demo, closeout, last):
     since = (demo or {}).get("ts") or last
     if not launched or (demo or {}).get("verdict") not in FILMING or not since:
         return demo
-    try:
-        idle = (datetime.now(timezone.utc) - datetime.fromisoformat(str(since).replace("Z", "+00:00"))).total_seconds() / 60
-    except ValueError:
-        return demo
-    if idle <= FILM_FUSE_MIN:
+    idle = _minutes_since(since)
+    if idle is None or idle <= FILM_FUSE_MIN:
         return demo
     return dict(demo or {}, verdict="no-demo", why=f"the film's maker left no word after {since}; `hb demo-launch <run id>` "
                                                    "films it again")
